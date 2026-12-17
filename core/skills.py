@@ -207,6 +207,19 @@ def interpret(agent, text):
     if m := match(r"(?:permanently )?delete (this(?: file| folder)?|.+?\.[a-z0-9]{1,5})"):
         return [step("fs_delete", path=m[1].strip(), permanent=q.lower().startswith("permanently"))]
 
+    if m := match(r"remember(?: that)? (.+)"):
+        return [step("memory_save", note=m[1].strip())]
+    if m := match(r"(?:what do you remember(?: about)? (.+)|show (?:my )?memor(?:y|ies))"):
+        return [step("memory_recall", query=(m[1] or "").strip())]
+    if m := match(r"forget(?: about)? (.+)"):
+        return [step("memory_forget", query=m[1].strip())]
+    if m := match(r"(?:fix (?:grammar|spelling)|proofread)[: ]+(.+)"):
+        return [step("writing_assist", action="fix_grammar", text=m[1].strip())]
+    if m := match(r"(?:rewrite professionally|polish text)[: ]+(.+)"):
+        return [step("writing_assist", action="rewrite_professional", text=m[1].strip())]
+    if m := match(r"(?:explain|fix) (?:this )?terminal error[: ]+(.+)"):
+        return [step("terminal_diagnose", output=m[1].strip())]
+
     # --- Tracked App Control & Discovered App Launch ---
     if match(r"(?:close|minimize|restore|maximize) it"):
         return [step("app_control", action=q.lower().split()[0])]
@@ -625,3 +638,65 @@ def register(agent, r, provider, stop):
         True,
         False,
     )
+
+    # --- Memory, Writing Assistant & Terminal/Coding Intelligence ---
+    def memory_save(note):
+        if not getattr(agent.prefs, "memory_enabled", True):
+            raise Refused("Local memory is disabled in Settings.")
+        cat = "project" if any(k in note.lower() for k in ("project", "repo", "folder", "workspace")) else (
+            "preference" if any(k in note.lower() for k in ("prefer", "always use", "favorite", "browser", "editor", "tone")) else "note"
+        )
+        entry = agent.memory.remember(cat, note[:48], note)
+        return f"Remembered under {entry.category}: {entry.title}"
+
+    def memory_recall(query=""):
+        if not getattr(agent.prefs, "memory_enabled", True):
+            raise Refused("Local memory is disabled in Settings.")
+        hits = agent.memory.recall(query, limit=6)
+        if not hits:
+            return "No saved memories match that yet."
+        return "\n".join(f"- [{h.category}] {h.title}: {h.content}" for h in hits)
+
+    def memory_forget(query):
+        if not getattr(agent.prefs, "memory_enabled", True):
+            raise Refused("Local memory is disabled in Settings.")
+        count = agent.memory.forget_matching(query)
+        return f"Removed {count} matching memor{'y' if count == 1 else 'ies'}." if count else "No matching memory found."
+
+    def writing_assist(action, text):
+        if not getattr(agent.prefs, "writing_assist", True):
+            raise Refused("Writing assistance is disabled in Settings.")
+        res = agent.writing.suggest(
+            text,
+            action=action,
+            provider=provider,
+            prefs=agent.prefs,
+            default_model=agent.settings.model,
+            host=agent.settings.host,
+            language=getattr(agent.prefs, "writing_language", "English"),
+            stop=stop,
+        )
+        return f"{res.suggested}\n\nDiff:\n{res.diff}" if res.changed else f"Looks clean already: {res.suggested}"
+
+    def terminal_diagnose(output):
+        if not getattr(agent.prefs, "coding_assist", True):
+            raise Refused("Coding assistance is disabled in Settings.")
+        res = agent.coding.analyze(
+            output,
+            action="terminal_error",
+            provider=provider,
+            prefs=agent.prefs,
+            default_model=agent.settings.model,
+            host=agent.settings.host,
+            stop=stop,
+        )
+        msg = res["analysis"]
+        if res.get("suggested_command"):
+            msg += f"\n\nSuggested command (requires approval): `{res['suggested_command']}`"
+        return msg
+
+    r.add("memory_save", "Saving to local memory", {"note": str}, memory_save, "memory", "low", False, True)
+    r.add("memory_recall", "Searching local memory", {"query": str}, memory_recall, "memory", "low", False, True)
+    r.add("memory_forget", "Removing from local memory", {"query": str}, memory_forget, "memory", "medium", True, False)
+    r.add("writing_assist", "Drafting writing suggestion", {"action": ("fix_grammar", "fix_spelling", "rewrite_professional", "make_concise", "improve_clarity", "summarize", "expand"), "text": str}, writing_assist, "writing", "low", False, True)
+    r.add("terminal_diagnose", "Diagnosing terminal output", {"output": str}, terminal_diagnose, "coding", "low", False, True)

@@ -38,7 +38,16 @@ class Hotkeys(QAbstractNativeEventFilter):
             )
         )
 
+    def copilot(self, name, callback):
+        user.UnregisterHotKey(None, 84)
+        self.handlers[84] = callback
+        if name == "Off":
+            return True
+        mods, vk = (6, 65) if name == "Ctrl+Shift+A" else (3, 75)  # Ctrl+Alt+K default
+        return bool(user.RegisterHotKey(None, 84, 0x4000 | mods, vk))
+
     def close(self):
+        user.UnregisterHotKey(None, 84)
         user.UnregisterHotKey(None, 83)
         self.escape(False)
         user.UnregisterHotKey(None, 81)

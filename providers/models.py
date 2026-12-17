@@ -71,7 +71,9 @@ def profiles(rows):
 
 def choose(prefs, default, fast=False, task=""):
     fallback = getattr(prefs, "model", "") or default
-    profile = "Fast" if fast else getattr(prefs, "profile", "Custom")
+    raw_profile = getattr(prefs, "profile", "Custom")
+    alias = {"Automatic": "Auto", "Deep": "Powerful", "Offline": "Balanced"}
+    profile = "Fast" if fast else alias.get(raw_profile, raw_profile)
     if profile == "Auto":
         import re
 
@@ -101,7 +103,7 @@ def choose(prefs, default, fast=False, task=""):
         measured = json.loads(RESULTS.read_text("utf8"))
         ranked = profiles(measured)
         selected = override_model or ranked.get(lookup_profile, default if fast else fallback)
-        if getattr(prefs, "profile", "") == "Auto" and selected != default:
+        if alias.get(getattr(prefs, "profile", ""), getattr(prefs, "profile", "")) == "Auto" and selected != default:
             import psutil
 
             cost = next(

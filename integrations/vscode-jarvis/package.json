@@ -1,0 +1,27 @@
+{
+  "name": "jarvis-copilot-bridge",
+  "displayName": "JARVIS Local Copilot",
+  "description": "Connects VS Code selection, diagnostics, and active file context to local JARVIS over an authenticated loopback bridge.",
+  "version": "0.1.0",
+  "publisher": "jarvis-local",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      { "command": "jarvis.explain", "title": "JARVIS: Explain Selection" },
+      { "command": "jarvis.fix", "title": "JARVIS: Fix Selection / Error" },
+      { "command": "jarvis.tests", "title": "JARVIS: Generate Unit Tests" },
+      { "command": "jarvis.document", "title": "JARVIS: Add Docstrings & Comments" },
+      { "command": "jarvis.ask", "title": "JARVIS: Ask About Selection" }
+    ]
+  }
+}

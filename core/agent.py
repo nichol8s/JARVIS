@@ -7,16 +7,19 @@ from dataclasses import dataclass, field
 from threading import Event
 
 from config.settings import ROOT
+from core.memory import MemoryStore
 from core.override import Override
 from core.router import parse
 from core.skills import interpret, register
 from tools import local
 from tools.artifacts import ArtifactEngine
 from tools.browser import BrowserUnavailable
+from tools.coding import CodingCopilot
 from tools.documents import DocumentManager
 from tools.filesystem import FileSystemController
 from tools.registry import Refused, Registry
 from tools.screen import COMMANDS, ScreenContextManager
+from tools.writing import WritingAssistant
 
 
 class Failure(str):
@@ -65,6 +68,9 @@ class Agent:
         self.screen = ScreenContextManager()
         self.fs = FileSystemController()
         self.artifacts = ArtifactEngine()
+        self.memory = MemoryStore()
+        self.writing = WritingAssistant()
+        self.coding = CodingCopilot()
         self.draft = self.selected = self.monitor = None
         self.last_app_hwnd = 0
         self.last_app_name = ""
@@ -96,6 +102,12 @@ class Agent:
             caps.append("email drafting and Outlook integration")
         else:
             disabled.append("email")
+        if getattr(p, "copilot_enabled", True) and getattr(p, "writing_assist", True):
+            caps.append("contextual writing assistance")
+        if getattr(p, "copilot_enabled", True) and getattr(p, "coding_assist", True):
+            caps.append("coding and terminal error assistance")
+        if getattr(p, "memory_enabled", True):
+            caps.append("local searchable memory")
         if getattr(p, "listen", True) or getattr(p, "speak_auto", True):
             caps.append("voice interaction and speech output")
         else:
@@ -200,7 +212,13 @@ class Agent:
 
     def authorize(self, task, tool, args, proposed):
         category = tool.category
-        if not getattr(self.prefs, category, True) or (
+        pref_map = {
+            "memory": "memory_enabled",
+            "writing": "writing_assist",
+            "coding": "coding_assist",
+        }
+        pref_key = pref_map.get(category, category)
+        if not getattr(self.prefs, pref_key, True) or (
             category == "automation" and not getattr(self.prefs, "launch", True)
         ):
             raise Refused("That permission is disabled in Settings.")

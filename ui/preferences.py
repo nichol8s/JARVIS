@@ -103,6 +103,14 @@ class Preferences:
     reduced: bool = False
     minimal: bool = False
     command: str = "Ctrl+Alt+Space"
+    copilot_enabled: bool = True
+    copilot_shortcut: str = "Ctrl+Alt+K"
+    writing_assist: bool = True
+    writing_language: str = "English"
+    inline_suggestions: bool = False
+    coding_assist: bool = True
+    bridge_enabled: bool = True
+    memory_enabled: bool = True
 
     @classmethod
     def read(cls):
@@ -372,6 +380,7 @@ def settings_dialog(prefs, settings, preview=lambda p: None, commit=lambda p: No
     form = page("General")
     choice("hotkey", "Activate", list(KEYS))
     choice("command", "Text command", ["Ctrl+Alt+Space", "Ctrl+Shift+J", "Off"])
+    choice("copilot_shortcut", "Desktop Copilot", ["Ctrl+Alt+K", "Ctrl+Shift+A", "Off"])
     choice(
         "position",
         "Position",
@@ -488,7 +497,7 @@ def settings_dialog(prefs, settings, preview=lambda p: None, commit=lambda p: No
     model = QLineEdit(draft.model)
     model.setPlaceholderText(f"Default ({settings.model})")
     choice("response_depth", "Response depth", ["Adaptive", "Concise", "Balanced", "Detailed"])
-    profile_box = choice("profile", "AI profile", ["Auto", "Fast", "Balanced", "Powerful", "Maximum", "Custom"])
+    profile_box = choice("profile", "AI profile", ["Auto", "Fast", "Balanced", "Deep", "Powerful", "Maximum", "Offline", "Custom"])
     active_label = QLabel()
     form.addRow("Resolved model", active_label)
     form.addRow("Custom text model", model)
@@ -636,7 +645,45 @@ def settings_dialog(prefs, settings, preview=lambda p: None, commit=lambda p: No
     )
     form = page("Memory")
     check("history", "Keep conversation in this session")
-    form.addRow(QLabel("Task history stores tool names, dates and outcomes locally."))
+    check("memory_enabled", "Enable persistent local memory")
+    from core.memory import MemoryStore
+
+    mem_store = MemoryStore()
+    mem_count = QLabel(f"Saved local memories: {len(mem_store.recall(limit=500))}")
+    form.addRow("Storage", mem_count)
+
+    def clear_mem():
+        if QMessageBox.question(d, "Memory", "Clear all persistent saved memories?", QMessageBox.Yes | QMessageBox.No) == QMessageBox.Yes:
+            mem_store.clear_all()
+            mem_count.setText("Saved local memories: 0")
+
+    def export_mem():
+        from tools.artifacts import ArtifactEngine
+
+        info = ArtifactEngine().create("md", "Jarvis Memory Export", mem_store.export_markdown(), folder="Desktop")
+        QMessageBox.information(d, "Memory Exported", f"Saved to {info['path']}")
+
+    button("Export memories to Desktop", export_mem)
+    button("Clear persistent memory", clear_mem)
+    form.addRow(QLabel("Task history and persistent memory stay local. Passwords/tokens are excluded."))
+
+    form = page("Writing & Coding")
+    check("copilot_enabled", "Enable Global Desktop Copilot (opt-in shortcut)")
+    check("writing_assist", "Intelligent writing assistance (spelling, grammar, rewrite)")
+    choice("writing_language", "Default writing language", ["English", "Hindi", "Malayalam"])
+    check("inline_suggestions", "Experimental inline assistance cues (no global Tab override)")
+    check("coding_assist", "Coding Copilot & Terminal Error Intelligence")
+    check("bridge_enabled", "Enable authenticated localhost VS Code bridge")
+    form.addRow(QLabel("No indiscriminate keylogging. Password/private windows are automatically excluded."))
+
+    form = page("Performance")
+    import psutil as _ps
+
+    vm = _ps.virtual_memory()
+    form.addRow("System RAM", QLabel(f"{vm.total / 2**30:.1f} GB total · {vm.available / 2**30:.1f} GB available"))
+    form.addRow("CPU usage", QLabel(f"{_ps.cpu_percent(0.05):.1f}%"))
+    button("Model status and telemetry", lambda: run("scripts/model_status.py"))
+    button("Benchmark installed models", lambda: run("scripts/benchmark_models.py"))
     form = page("Permissions")
     choice("autonomy", "Autonomy", ["Low", "Balanced"])
     for k, label in [
@@ -696,6 +743,10 @@ def settings_dialog(prefs, settings, preview=lambda p: None, commit=lambda p: No
     button("Open logs", lambda: os.startfile(ROOT / "data/logs"))
     button("Open configuration", lambda: os.startfile(FILE.parent))
     button("Run doctor", lambda: run("scripts/doctor.py"))
+    form = page("About")
+    form.addRow(QLabel("JARVIS Desktop AI Companion — Local-First Architecture"))
+    form.addRow(QLabel("Shortcuts: Ctrl+Space (Voice) · Ctrl+Alt+Space (Text) · Ctrl+Alt+K (Copilot)"))
+    form.addRow(QLabel("Privacy: Local Ollama, Whisper/Vosk, SQLite Memory, Loopback Bridge"))
     fields = {"model": model, "fast_model": fast_model, "balanced_model": balanced_model,
               "powerful_model": powerful_model, "agent_model": agent_model,
               "vision_model": vision, "elevenlabs_voice": el_voice}

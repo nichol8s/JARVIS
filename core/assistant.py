@@ -61,6 +61,11 @@ class Assistant:
             if depth in ("detailed", "teaching"):
                 sys_prompt = sys_prompt.replace("concise ", "thorough ")
             sys_prompt += DEPTH_PROMPTS[depth]
+        if getattr(self.agent.prefs, "memory_enabled", True) and hasattr(self.agent, "memory"):
+            hits = self.agent.memory.recall(query["content"], limit=3)
+            if hits:
+                notes = "; ".join(f"{h.title}: {h.content}" for h in hits)
+                sys_prompt += f"\nRelevant saved user context (local memory): {notes}"
         return [
             {"role": "system", "content": sys_prompt},
             *recent,
@@ -145,7 +150,7 @@ class Assistant:
             if isinstance(provider, Ollama) and self.agent.prefs:
                 from providers.models import choose
 
-                if self.agent.prefs.profile=="Auto" and not self.agent.override.active:
+                if getattr(self.agent.prefs, "profile", "Custom") in ("Auto", "Automatic") and not self.agent.override.active:
                     name=choose(self.agent.prefs, self.settings.model,task=text)
                     provider=Ollama(provider.host,name,provider.cancelled)
                     logging.getLogger("LLM").info("auto model=%s",name)
