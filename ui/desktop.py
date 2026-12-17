@@ -8,9 +8,9 @@ from pathlib import Path
 from threading import Thread, Event
 
 from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Slot
-from PySide6.QtGui import QCursor, QIcon, QRegion, QSurfaceFormat
+from PySide6.QtGui import QColor, QCursor, QIcon, QPainter, QRegion, QSurfaceFormat
 from PySide6.QtQuick import QQuickView
-from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 
 from core.assistant import Assistant
 from core.events import Events, State as S
@@ -84,8 +84,38 @@ def restore_focus(origin, own_hwnds=()):
             pass
 
 
+class HitZone(QWidget):
+    """Non-activating transparent click catcher for compact action pills only."""
+
+    def __init__(self, on_click):
+        super().__init__()
+        self._on_click = on_click
+        self.setWindowTitle("JARVIS Actions")
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setWindowFlags(
+            Qt.Tool
+            | Qt.FramelessWindowHint
+            | Qt.WindowStaysOnTopHint
+            | Qt.WindowDoesNotAcceptFocus
+        )
+        self.setCursor(Qt.PointingHandCursor)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        # 1/255 alpha keeps the hit surface invisible while allowing Win32 hit-testing.
+        p.fillRect(self.rect(), QColor(0, 0, 0, 1))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            pos = event.globalPosition().toPoint()
+            self._on_click(pos)
+            event.accept()
+
+
 class Desktop(QObject):
     approval = Signal(object)
+    copilot_ready = Signal(str, str, str, bool)
     paused = False
     pending = None
 
@@ -225,10 +255,16 @@ class Desktop(QObject):
         self.approval.connect(self.confirm, Qt.QueuedConnection)
         self.panel.expand.connect(self.expand_response)
         self.panel.collapse.connect(self.collapse_response)
+        self.panel.stopRequested.connect(self.stop_action)
         self.panel.copyRequested.connect(self.copy_response)
+        self.panel.copyCodeRequested.connect(self.copy_code)
         self.panel.readAloudRequested.connect(self.read_aloud)
         self.panel.saveRequested.connect(lambda: self.export_response("md"))
         self.panel.exportRequested.connect(self.export_response)
+        self.panel.regenerateRequested.connect(self.regenerate_last)
+        self.panel.continueRequested.connect(self.continue_response)
+        self.panel.followUpRequested.connect(self.text)
+        self.panel.searchUpdated.connect(self.update_search)
         self.panel.openArtifactRequested.connect(self.open_artifact)
         self.panel.revealArtifactRequested.connect(self.reveal_artifact)
         self.panel.dropped.connect(self.drop)
@@ -237,6 +273,22 @@ class Desktop(QObject):
         self.panel.editing.connect(self.edit)
         self.panel.listenAgain.connect(self.follow_up)
         self.panel.hitRectChanged.connect(self.mask)
+        self.hit_zone = HitZone(self._handle_hit_click)
+        self.copilot_view = view("CopilotMenu", self.prefs.top)
+        self.copilot_view.resize(400, 410)
+        self.copilot_panel = self.copilot_view.rootObject()
+        self.copilot_panel.actionSelected.connect(self.run_copilot_action)
+        self.copilot_panel.replaceClicked.connect(self.copilot_replace)
+        self.copilot_panel.copyClicked.connect(self.copilot_copy)
+        self.copilot_panel.undoClicked.connect(self.copilot_undo)
+        self.copilot_panel.openInJarvisClicked.connect(self.copilot_open_jarvis)
+        self.copilot_panel.closed.connect(self.close_copilot)
+        self.copilot_ready.connect(self._apply_copilot_result, Qt.QueuedConnection)
+        self._copilot_ctx = None
+        self._copilot_result = ""
+        self._copilot_undo = []
+        self._copilot_stop = Event()
+        self.bridge = None
         self.origin = 0
         self.context_bias = 0.0
         passive(self.orb)
@@ -245,13 +297,18 @@ class Desktop(QObject):
         self.expiry.timeout.connect(self.sync_mode)
         self.timer = QTimer(self, singleShot=True)
         self.timer.timeout.connect(self.dismiss)
-        self.keys = Hotkeys(self.toggle, self.dismiss)
+        self.keys = Hotkeys(self.toggle, self.handle_escape)
         QApplication.instance().installNativeEventFilter(self.keys)
         self.tray = QSystemTrayIcon(QIcon(str(HERE / "icon.svg")), self)
-        self.tray.setToolTip("JARVIS 3.2")
+        self.tray.setToolTip("JARVIS 4")
         self.menu = QMenu()
         self.menu.addAction("Activate JARVIS", self.toggle)
         self.menu.addAction("Text command", self.text)
+        self.menu.addAction("Desktop Copilot", self.open_copilot)
+        self.copilot_paused = self.menu.addAction("Pause Copilot")
+        self.copilot_paused.setCheckable(True)
+        self.copilot_paused.setChecked(not getattr(self.prefs, "copilot_enabled", True))
+        self.copilot_paused.triggered.connect(self.toggle_copilot_pause)
         self.muted = self.menu.addAction("Mute voice")
         self.muted.setCheckable(True)
         self.muted.setChecked(self.prefs.mute)
@@ -303,17 +360,53 @@ class Desktop(QObject):
         y = area.top() + 8 if pos == "Top center" else area.bottom() - h + 6
         self.cap.setGeometry(x, y, w, h)
 
+    def _sync_rich_response(self, search=""):
+        from ui.markdown import extract_code_blocks, markdown_to_html
+
+        text = self.panel.property("effectiveFullText") or ""
+        if not text:
+            self.panel.setProperty("fullHtml", "")
+            self.panel.setProperty("hasCode", False)
+            return
+        self.panel.setProperty("hasCode", bool(extract_code_blocks(text)))
+        self.panel.setProperty("fullHtml", markdown_to_html(text, accent=self.prefs.accent, search=search))
+
     def expand_response(self):
         self.timer.stop()
+        self._sync_rich_response(self.panel.property("searchQuery") or "")
         self.position_cap(expanded=True)
         self.panel.setProperty("expanded", True)
         self.mask()
 
     def collapse_response(self):
+        self.panel.setProperty("searchOpen", False)
+        self.panel.setProperty("searchQuery", "")
         self.panel.setProperty("expanded", False)
         self.position_cap(expanded=False)
         self.mask()
         self.timer.start(self.prefs.follow * 1000)
+
+    def update_search(self, term):
+        self._sync_rich_response(term or "")
+
+    def copy_code(self):
+        self.timer.stop()
+        from tools.screen import write_clipboard
+        from ui.markdown import extract_code_blocks
+
+        text = self.panel.property("effectiveFullText") or ""
+        blocks = extract_code_blocks(text)
+        if blocks:
+            write_clipboard("\n\n".join(code for _, code in blocks))
+
+    def regenerate_last(self):
+        q = getattr(self, "_last_query", "").strip()
+        if q:
+            self.submit(q)
+
+    def continue_response(self):
+        if getattr(self.backend, "last_answer", ""):
+            self.submit("Continue and expand your previous explanation concisely without repeating earlier sections.")
 
     def copy_response(self):
         self.timer.stop()
@@ -338,14 +431,66 @@ class Desktop(QObject):
         if not text:
             return
         try:
-            from tools.artifacts import ArtifactEngine
+            from tools.artifacts import ArtifactEngine, _safe_stem
 
-            info = ArtifactEngine().create(fmt, "Jarvis Note", text, folder="Desktop")
+            engine = ArtifactEngine()
+            query = getattr(self, "_last_query", "").strip()
+            base_title = _safe_stem(query or "Jarvis Note", default="Jarvis Note")[:48]
+            title = base_title
+            candidate = engine.resolve_destination(fmt, title, folder="Desktop")
+            counter = 2
+            while candidate.exists() and counter < 100:
+                title = f"{base_title} ({counter})"
+                candidate = engine.resolve_destination(fmt, title, folder="Desktop")
+                counter += 1
+            info = engine.create(fmt, title, text, folder="Desktop", ask=self.ask)
             self.set_artifact(info)
             self.collapse_response()
         except Exception as exc:
             logging.warning("export_failed type=%s", type(exc).__name__)
             self.panel.setProperty("detail", f"Export failed: {exc}")
+
+    def stop_action(self):
+        self.stop.set()
+        self.bus.session += 1
+        state = self.bus.state
+        if state == S.SPEAKING:
+            answer = getattr(self.backend, "last_answer", "") or self.panel.property("effectiveFullText") or ""
+            self.bus.move(S.SUCCESS, answer)
+            if not self.panel.property("expanded"):
+                self.timer.start(self.prefs.follow * 1000)
+        elif state in (S.THINKING, S.EXECUTING):
+            if self.partial.strip():
+                self.backend.last_answer = self.partial
+                self.panel.setProperty("fullText", self.partial)
+                self.bus.move(S.SUCCESS, self.partial)
+            else:
+                self.bus.move(S.READY, "Cancelled.")
+                self.timer.start(2500)
+        self.mask()
+
+    def handle_escape(self):
+        if self.panel.property("expanded"):
+            self.collapse_response()
+            return
+        if self.bus.state == S.SPEAKING:
+            self.stop_action()
+            return
+        self.dismiss()
+
+    def _handle_hit_click(self, global_pos):
+        local = global_pos - self.cap.position()
+        for prop, action in (
+            ("stopPillRect", self.stop_action),
+            ("copyPillRect", self.copy_response),
+            ("morePillRect", self.expand_response),
+        ):
+            r = self.panel.property(prop)
+            if r and hasattr(r, "toRect"):
+                r = r.toRect()
+            if r and not r.isEmpty() and r.contains(local):
+                action()
+                return
 
     def set_artifact(self, info):
         if not info:
@@ -371,26 +516,263 @@ class Desktop(QObject):
             subprocess.Popen(["explorer.exe", f"/select,{path}"])
 
     def mask(self):
+        self.cap.setMask(QRegion())
         if self.bus.state == S.DORMANT:
+            if hasattr(self, "hit_zone"):
+                self.hit_zone.hide()
             return
-        rect = self.panel.property("hitRect").toRect()
-        if rect.isEmpty():
-            self.cap.setMask(QRegion())
-            passive(self.cap, True)
-            return
-        from PySide6.QtGui import QPainterPath
-
-        outline = QPainterPath()
-        radius = min(27, max(8, rect.height() // 2))
-        outline.addRoundedRect(rect, radius, radius)
-        self.cap.setMask(QRegion(outline.toFillPolygon().toPolygon()))
-        if self.panel.property("interactive"):
+        interactive = bool(self.panel.property("interactive"))
+        expanded = bool(self.panel.property("expanded"))
+        review = bool(self.panel.property("review"))
+        has_artifact = bool(self.panel.property("hasArtifact"))
+        if interactive:
+            if hasattr(self, "hit_zone"):
+                self.hit_zone.hide()
             focus_text(self.cap)
-        else:
+            return
+        if expanded or review or has_artifact:
+            if hasattr(self, "hit_zone"):
+                self.hit_zone.hide()
             passive(self.cap, False)
+            return
+        # Compact / passive modes keep cap unclipped and 100% click-through;
+        # only the tiny compact action bar gets an invisible HitZone.
+        passive(self.cap, True)
+        rect = self.panel.property("hitRect")
+        if hasattr(rect, "toRect"):
+            rect = rect.toRect()
+        if hasattr(self, "hit_zone"):
+            if rect and not rect.isEmpty() and self.cap.isVisible():
+                pos = self.cap.position()
+                self.hit_zone.setGeometry(pos.x() + rect.x(), pos.y() + rect.y(), rect.width(), rect.height())
+                if bool(self.hit_zone.windowFlags() & Qt.WindowStaysOnTopHint) != self.prefs.top:
+                    self.hit_zone.setWindowFlag(Qt.WindowStaysOnTopHint, self.prefs.top)
+                self.hit_zone.show()
+                passive(self.hit_zone, False)
+                self.hit_zone.raise_()
+            else:
+                self.hit_zone.hide()
 
     def own_hwnds(self):
-        return {int(self.cap.winId()), int(self.edge.winId()), int(self.orb.winId())}
+        hwnds = {int(self.cap.winId()), int(self.edge.winId()), int(self.orb.winId())}
+        if hasattr(self, "hit_zone") and self.hit_zone.isVisible():
+            hwnds.add(int(self.hit_zone.winId()))
+        if hasattr(self, "copilot_view") and self.copilot_view.isVisible():
+            hwnds.add(int(self.copilot_view.winId()))
+        return hwnds
+
+    def toggle_copilot_pause(self, paused):
+        self.prefs.copilot_enabled = not paused
+        self.prefs.save()
+        if hasattr(self, "orb"):
+            self.orb.rootObject().setProperty("contextAvailable", not paused)
+
+    def open_copilot(self):
+        if not getattr(self.prefs, "copilot_enabled", True):
+            self.tray.showMessage("JARVIS", "Desktop Copilot is paused in Settings.")
+            return
+        from core.copilot import acquire_selection
+
+        fg = win32gui.GetForegroundWindow()
+        target = fg if fg and fg not in self.own_hwnds() else self.origin
+        try:
+            ctx = acquire_selection(target, self.prefs)
+        except Exception as exc:
+            self.tray.showMessage("JARVIS Copilot", str(exc))
+            return
+        self._copilot_ctx = ctx
+        self._copilot_result = ""
+        if ctx.context_kind == "terminal":
+            actions = [
+                {"key": "terminal_error", "label": "Explain & diagnose error", "hint": "Terminal"},
+                {"key": "fix", "label": "Suggest safe fix", "hint": "Approval"},
+                {"key": "explain", "label": "Explain output", "hint": ""},
+                {"key": "ask_jarvis", "label": "Ask JARVIS…", "hint": ""},
+            ]
+        elif ctx.context_kind == "code":
+            actions = [
+                {"key": "explain", "label": "Explain code", "hint": ctx.language or "Code"},
+                {"key": "fix", "label": "Find bugs & fix", "hint": ""},
+                {"key": "optimize", "label": "Optimize", "hint": ""},
+                {"key": "refactor", "label": "Refactor", "hint": ""},
+                {"key": "tests", "label": "Generate unit tests", "hint": ""},
+                {"key": "document", "label": "Add docstrings", "hint": ""},
+                {"key": "security", "label": "Security audit", "hint": ""},
+                {"key": "fix_grammar", "label": "Fix writing / comments", "hint": "Writing"},
+                {"key": "ask_jarvis", "label": "Ask JARVIS…", "hint": ""},
+            ]
+        else:
+            actions = [
+                {"key": "fix_grammar", "label": "Fix grammar & spelling", "hint": "Instant"},
+                {"key": "fix_spelling", "label": "Fix spelling only", "hint": ""},
+                {"key": "rewrite_professional", "label": "Rewrite professionally", "hint": ""},
+                {"key": "make_concise", "label": "Make concise", "hint": ""},
+                {"key": "improve_clarity", "label": "Improve clarity", "hint": ""},
+                {"key": "summarize", "label": "Summarize", "hint": ""},
+                {"key": "explain", "label": "Explain", "hint": ""},
+                {"key": "translate", "label": f"Translate ({getattr(self.prefs, 'writing_language', 'English')})", "hint": ""},
+                {"key": "ask_jarvis", "label": "Ask JARVIS…", "hint": ""},
+            ]
+        p = self.copilot_panel
+        p.setProperty("appName", ctx.app)
+        p.setProperty("contextKind", ctx.context_kind)
+        p.setProperty("language", ctx.language)
+        p.setProperty("selectedSnippet", ctx.selected.replace("\n", " ")[:120])
+        p.setProperty("actions", actions)
+        p.setProperty("accent", self.prefs.accent)
+        p.setProperty("secondary", self.prefs.secondary)
+        p.setProperty("canReplace", bool(ctx.selected and not ctx.via_clipboard and ctx.context_kind != "terminal"))
+        p.setProperty("canUndo", bool(self._copilot_undo))
+
+        screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+        area = screen.availableGeometry()
+        dpr = screen.devicePixelRatio() or 1.0
+        w, h = self.copilot_view.width(), self.copilot_view.height()
+        if ctx.caret_rect:
+            cx = int(ctx.caret_rect[0] / dpr) + 12
+            cy = int((ctx.caret_rect[1] + ctx.caret_rect[3]) / dpr) + 8
+        else:
+            cur = QCursor.pos()
+            cx, cy = cur.x() + 14, cur.y() + 14
+        x = max(area.left() + 8, min(cx, area.right() - w - 8))
+        y = max(area.top() + 8, min(cy, area.bottom() - h - 8))
+        self.copilot_view.setPosition(x, y)
+        self.copilot_view.show()
+        focus_text(self.copilot_view)
+        p.resetMenu()
+
+    def close_copilot(self):
+        self._copilot_stop.set()
+        if hasattr(self, "copilot_view"):
+            self.copilot_view.hide()
+        if self._copilot_ctx and win32gui.IsWindow(self._copilot_ctx.hwnd):
+            restore_focus(self._copilot_ctx.hwnd, self.own_hwnds())
+
+    @Slot(str)
+    def run_copilot_action(self, key):
+        ctx = self._copilot_ctx
+        if not ctx:
+            return
+        if key == "ask_jarvis":
+            sel = ctx.selected
+            self.close_copilot()
+            self.text()
+            if sel:
+                self.panel.suggest(f"Explain or help with: {sel[:180]}")
+            return
+        self._copilot_stop.set()
+        self._copilot_stop = stop = Event()
+        p = self.copilot_panel
+        p.setProperty("previewMode", True)
+        p.setProperty("busy", True)
+        p.setProperty("statusText", "Working locally…")
+        p.setProperty("resultText", "")
+        p.setProperty("diffText", "")
+
+        def work():
+            try:
+                if ctx.context_kind == "writing" or key in (
+                    "fix_grammar",
+                    "fix_spelling",
+                    "rewrite_professional",
+                    "make_concise",
+                    "improve_clarity",
+                    "summarize",
+                    "explain",
+                    "translate",
+                ) and ctx.context_kind == "writing":
+                    sugg = self.backend.agent.writing.suggest(
+                        ctx.selected,
+                        action=key,
+                        prefs=self.prefs,
+                        default_model=self.settings.model,
+                        host=self.settings.host,
+                        language=getattr(self.prefs, "writing_language", "English"),
+                        stop=stop,
+                    )
+                    if not stop.is_set():
+                        self.copilot_ready.emit(
+                            sugg.suggested,
+                            sugg.diff,
+                            f"{key.replace('_', ' ').title()} · via {sugg.source}",
+                            bool(ctx.selected and key not in ("summarize", "explain") and ctx.context_kind != "terminal"),
+                        )
+                else:
+                    res = self.backend.agent.coding.analyze(
+                        ctx.selected,
+                        action=key,
+                        language=ctx.language,
+                        filename=ctx.title,
+                        prefs=self.prefs,
+                        default_model=self.settings.model,
+                        host=self.settings.host,
+                        stop=stop,
+                    )
+                    notes = ("Static checks:\n- " + "\n- ".join(res["diagnostics"]) + "\n\n") if res["diagnostics"] else ""
+                    cmd_note = f"\n\nSuggested command (requires approval): {res['suggested_command']}" if res.get("suggested_command") else ""
+                    if not stop.is_set():
+                        self.copilot_ready.emit(notes + res["analysis"] + cmd_note, "", f"Coding · {res['language']}", False)
+            except Exception as exc:
+                if not stop.is_set():
+                    self.copilot_ready.emit(f"Could not complete: {exc}", "", "Unavailable", False)
+
+        Thread(target=work, daemon=True).start()
+
+    @Slot(str, str, str, bool)
+    def _apply_copilot_result(self, text, diff, status, replaceable):
+        self._copilot_result = text
+        p = self.copilot_panel
+        p.setProperty("busy", False)
+        p.setProperty("statusText", status)
+        p.setProperty("resultText", text)
+        p.setProperty("diffText", diff)
+        p.setProperty("canReplace", replaceable)
+
+    def copilot_replace(self):
+        ctx = self._copilot_ctx
+        if not ctx or not self._copilot_result:
+            return
+        from core.copilot import replace_selection
+
+        try:
+            msg = replace_selection(ctx.hwnd, self._copilot_result, self._copilot_undo)
+            self.copilot_panel.setProperty("statusText", msg)
+            self.copilot_panel.setProperty("canUndo", True)
+        except Exception as exc:
+            self.copilot_panel.setProperty("statusText", str(exc))
+
+    def copilot_copy(self):
+        if self._copilot_result:
+            from tools.screen import write_clipboard
+
+            write_clipboard(self._copilot_result)
+            self.copilot_panel.setProperty("statusText", "Copied suggestion to clipboard.")
+
+    def copilot_undo(self):
+        if not self._copilot_undo:
+            return
+        from core.copilot import undo_last_replacement
+
+        try:
+            msg = undo_last_replacement(self._copilot_undo.pop())
+            self.copilot_panel.setProperty("statusText", msg)
+            self.copilot_panel.setProperty("canUndo", bool(self._copilot_undo))
+        except Exception as exc:
+            self.copilot_panel.setProperty("statusText", str(exc))
+
+    def copilot_open_jarvis(self):
+        res = self._copilot_result
+        self.close_copilot()
+        if not res:
+            return
+        if self.bus.state == S.DORMANT:
+            self.activate(False)
+        self.backend.last_answer = res
+        self.panel.setProperty("fullText", res)
+        self.panel.setProperty("detail", res)
+        self.bus.move(S.THINKING, "")
+        self.bus.move(S.SUCCESS, res)
+        self.expand_response()
 
     def exit_interactive(self, restore=True):
         was_interactive = bool(self.panel.property("interactive")) or (
@@ -403,15 +785,27 @@ class Desktop(QObject):
             restore_focus(self.origin, self.own_hwnds())
 
     def apply_ui(self):
-        for win in (self.orb, self.cap, self.edge):
+        for win in (self.orb, self.cap, self.edge, self.copilot_view):
             win.setFlag(Qt.WindowStaysOnTopHint, self.prefs.top)
         passive(self.orb)
         self.orb.setVisible(self.prefs.style in ("Both", "Floating Orb"))
+        self.orb.rootObject().setProperty("contextAvailable", getattr(self.prefs, "copilot_enabled", True))
         self.preview(self.prefs)
         if not self.keys.command(self.prefs.command, self.text):
             self.tray.showMessage("Jarvis", "Command shortcut busy.")
+        if not self.keys.copilot(getattr(self.prefs, "copilot_shortcut", "Ctrl+Alt+K"), self.open_copilot):
+            self.tray.showMessage("Jarvis", "Copilot shortcut busy.")
         if not self.keys.register(self.prefs.hotkey):
             self.tray.showMessage("JARVIS", "Shortcut busy. Use the tray to activate.")
+        if getattr(self.prefs, "bridge_enabled", True):
+            if self.bridge is None:
+                from core.bridge import EditorBridge
+
+                self.bridge = EditorBridge(self.settings, lambda: self.prefs)
+                self.bridge.start()
+        elif self.bridge is not None:
+            self.bridge.stop()
+            self.bridge = None
         self.watch()
 
     def restart(self):
@@ -460,17 +854,25 @@ class Desktop(QObject):
 
     def shutdown(self):
         self.closing = True
+        self._copilot_stop.set()
         self.stop.set()
         for worker in self.workers:
             worker.join(0.4)
         self.keys.close()
+        if hasattr(self, "copilot_view"):
+            self.copilot_view.close()
+        if self.bridge is not None:
+            self.bridge.stop()
+            self.bridge = None
+        if hasattr(self, "hit_zone"):
+            self.hit_zone.close()
         self.backend.agent.screen.clear()
         if self.backend.agent.browser:
             self.backend.agent.browser.close()
         self.tray.hide()
 
     def render(self, phase, detail):
-        for item in (self.panel, self.edge.rootObject()):
+        for item in (self.panel, self.edge.rootObject(), self.orb.rootObject()):
             item.setProperty("phase", phase)
             item.setProperty("level", 0.0)
         self.panel.setProperty("detail", detail)
@@ -483,6 +885,9 @@ class Desktop(QObject):
             self.dismiss()
 
     def text(self):
+        if self.panel.property("expanded"):
+            self.panel.setProperty("expanded", False)
+            self.position_cap(expanded=False)
         if self.bus.state == S.DORMANT:
             self.activate(True)
         else:
@@ -591,6 +996,8 @@ class Desktop(QObject):
 
     def hide(self):
         self.edge.hide()
+        if hasattr(self, "hit_zone"):
+            self.hit_zone.hide()
         self.cap.hide()
         self.bus.move(S.DORMANT)
         self.orb.setVisible(self.prefs.style in ("Both", "Floating Orb"))
@@ -691,9 +1098,9 @@ class Desktop(QObject):
         if kind == "interrupt":
             self.dismiss()
         elif kind == "tool":
-            self.panel.setProperty(
-                "observing", value.startswith(("Screen context", "Observe window"))
-            )
+            obs = value.startswith(("Screen context", "Observe window"))
+            self.panel.setProperty("observing", obs)
+            self.orb.rootObject().setProperty("observing", obs)
             bias = self.context_bias
             if bias == 0.0 and any(k in value for k in ("YouTube", "Google", "browser")):
                 bias = 0.24
@@ -715,6 +1122,8 @@ class Desktop(QObject):
                 self.backend.history = history
             self.backend.last_answer = answer
             self.panel.setProperty("fullText", answer)
+            self.panel.setProperty("contextTag", f"{self.settings.model} · Local")
+            self._sync_rich_response("")
             artifact = getattr(self.backend.agent, "last_artifact", None)
             if artifact:
                 self.set_artifact(artifact)
@@ -748,7 +1157,7 @@ class Desktop(QObject):
         elif kind == "listening" and self.bus.state in (S.ACTIVATING, S.READY):
             self.bus.move(S.LISTENING, "")
         elif kind == "level":
-            for item in (self.panel, self.edge.rootObject()):
+            for item in (self.panel, self.edge.rootObject(), self.orb.rootObject()):
                 item.setProperty("level", value)
         elif kind == "partial":
             self.panel.setProperty("detail", value)

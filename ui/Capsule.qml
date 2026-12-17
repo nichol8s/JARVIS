@@ -6,6 +6,11 @@ Item {
     property string phase: "dormant"
     property string detail: ""
     property string fullText: ""
+    property string fullHtml: ""
+    property bool hasCode: false
+    property string searchQuery: ""
+    property bool searchOpen: false
+    property string contextTag: ""
     property bool expanded: false
     property string artifactPath: ""
     property string artifactFormat: ""
@@ -49,16 +54,18 @@ Item {
             return minimal ? "" : "Thinking"
         if ((phase === "activating" || phase === "listening") && detail === "Starting microphone…")
             return ""
-        return detail
+        return detail.replace(/^\s{0,3}#{1,6}\s+/gm, "").replace(/\*\*/g, "")
     }
 
     property string effectiveFullText: fullText.length > 0 ? fullText : displayDetail
     property bool isLongResponse: (label.truncated || effectiveFullText.length > 220 || effectiveFullText.split("\n").length > 3) && ["success", "speaking"].includes(phase) && !interactive
+    property bool canStop: ["thinking", "executing", "speaking"].includes(phase) && !interactive && !review
+    property bool hasCompactActions: !expanded && !interactive && !review && !hasArtifact && (isLongResponse || canStop)
 
     property bool compactCore: !interactive && !review && !expanded && !hasArtifact && (
         phase === "activating"
         || phase === "deactivating"
-        || ((phase === "listening" || phase === "transcribing") && displayDetail === "")
+        || ((phase === "ready" || phase === "listening" || phase === "transcribing") && displayDetail === "")
         || (minimal && phase === "thinking" && displayDetail === "")
     )
 
@@ -75,10 +82,20 @@ Item {
     property rect hitRect: {
         if (interactive || review || expanded || hasArtifact)
             return Qt.rect(Math.round(frame.x), Math.round(frame.y), Math.round(frame.width), Math.round(frame.height))
-        if (isLongResponse)
-            return Qt.rect(Math.round(frame.x + detailsPill.x), Math.round(frame.y + detailsPill.y), Math.round(detailsPill.width), Math.round(detailsPill.height))
+        if (hasCompactActions)
+            return Qt.rect(Math.round(frame.x + compactBar.x), Math.round(frame.y + compactBar.y), Math.round(compactBar.width), Math.round(compactBar.height))
         return Qt.rect(0, 0, 0, 0)
     }
+
+    property rect morePillRect: isLongResponse && !expanded && !hasArtifact && !interactive
+        ? Qt.rect(Math.round(frame.x + compactBar.x + detailsPill.x), Math.round(frame.y + compactBar.y + detailsPill.y), Math.round(detailsPill.width), Math.round(detailsPill.height))
+        : Qt.rect(0, 0, 0, 0)
+    property rect copyPillRect: isLongResponse && !expanded && !hasArtifact && !interactive
+        ? Qt.rect(Math.round(frame.x + compactBar.x + compactCopyPill.x), Math.round(frame.y + compactBar.y + compactCopyPill.y), Math.round(compactCopyPill.width), Math.round(compactCopyPill.height))
+        : Qt.rect(0, 0, 0, 0)
+    property rect stopPillRect: canStop && !expanded && !hasArtifact && !interactive
+        ? Qt.rect(Math.round(frame.x + compactBar.x + compactStopPill.x), Math.round(frame.y + compactBar.y + compactStopPill.y), Math.round(compactStopPill.width), Math.round(compactStopPill.height))
+        : Qt.rect(0, 0, 0, 0)
 
     signal submitted(string query)
     signal inputRequested()
@@ -87,18 +104,61 @@ Item {
     signal listenAgain()
     signal expand()
     signal collapse()
+    signal stopRequested()
     signal copyRequested()
+    signal copyCodeRequested()
     signal readAloudRequested()
     signal saveRequested()
     signal exportRequested(string fmt)
+    signal regenerateRequested()
+    signal continueRequested()
+    signal followUpRequested()
+    signal searchUpdated(string term)
     signal openArtifactRequested()
     signal revealArtifactRequested()
     signal dropped(string path)
 
+    function formatDisplayMarkdown(raw) {
+        if (!raw) return ""
+        let out = raw
+        // Clean display math blocks $$...$$ and inline $...$ into readable Unicode notation for TextEdit.MarkdownText
+        function cleanLatex(expr) {
+            return expr
+                .replace(/\\text\{([^}]*)\}/g, "$1")
+                .replace(/\\frac\{([^}]*)\}\{([^}]*)\}/g, "($1) / ($2)")
+                .replace(/\\sqrt\{([^}]*)\}/g, "√($1)")
+                .replace(/\\cdot/g, "·")
+                .replace(/\\times/g, "×")
+                .replace(/\\quad/g, "  ")
+                .replace(/\\left\(/g, "(")
+                .replace(/\\right\)/g, ")")
+                .replace(/\\rightarrow/g, "→")
+                .replace(/\\le/g, "≤")
+                .replace(/\\ge/g, "≥")
+                .replace(/\\approx/g, "≈")
+                .replace(/\\sum/g, "∑")
+                .replace(/\\([A-Za-z]+)/g, "$1")
+                .trim()
+        }
+        out = out.replace(/\$\$([\s\S]*?)\$\$/g, (_, m) => "\n> `" + cleanLatex(m).replace(/\n+/g, " ") + "`\n")
+        out = out.replace(/\$([^$\n]{1,160}?)\$/g, (_, m) => "`" + cleanLatex(m) + "`")
+        return out
+    }
+
+    function scrollBy(delta) {
+        let maxY = Math.max(0, scroller.contentHeight - scroller.height)
+        scroller.contentY = Math.max(0, Math.min(maxY, scroller.contentY + delta))
+    }
+
     function reset() {
         review = false
         expanded = false
+        searchOpen = false
+        searchQuery = ""
         fullText = ""
+        fullHtml = ""
+        hasCode = false
+        contextTag = ""
         artifactPath = ""
         artifactFormat = ""
         artifactTitle = ""
@@ -223,7 +283,8 @@ Item {
         if (interactive || review)
             return Math.min(root.width - 36, Math.round(420 * scaleFactor))
         let contentW = Math.ceil(measureLabel.contentWidth)
-        let minW = hasBadge ? 148 : 112
+        let actionW = hasCompactActions ? Math.max(96, Math.ceil(compactBar.width) + 22) : 0
+        let minW = Math.max(hasBadge ? 148 : 112, 68 + actionW + (contentW < 100 && canStop ? 36 : 0))
         let extraRight = isLongResponse ? 38 : 22
         return Math.max(minW, Math.min(root.width - 36, 56 + contentW + extraRight))
     }
@@ -241,8 +302,8 @@ Item {
             return 54
         let badgeH = hasBadge ? 20 : 0
         let textH = Math.min(66, Math.ceil(measureLabel.contentHeight))
-        let detailsH = isLongResponse ? 28 : 0
-        return Math.max(coreDiameter, Math.min(152, 26 + badgeH + textH + detailsH))
+        let detailsH = hasCompactActions ? 34 : 0
+        return Math.max(coreDiameter, Math.min(160, 28 + badgeH + textH + detailsH))
     }
 
     // Soft 2D radial ambient bloom behind the core (zero rectangular clipping)
@@ -273,19 +334,17 @@ Item {
         }
     }
 
-    // Subtle soft shadow behind glass (feathered, never boxy)
-    Repeater {
-        model: 3
-        Rectangle {
-            required property int index
-            x: Math.round(frame.x - (index + 1) * 2.5)
-            y: Math.round(frame.y + 2 + index * 1.4)
-            width: Math.round(frame.width + (index + 1) * 5)
-            height: Math.round(frame.height + (index + 1) * 5)
-            radius: frame.radius + (index + 1) * 2.5
-            color: Qt.rgba(0, 0, 0, 0.14 - index * 0.04)
-            opacity: root.opacity
-        }
+    // Subtle soft shadow aligned to frame scale (never oversized or muddy on light pages)
+    Rectangle {
+        visible: !root.compactCore && root.activeVisual
+        x: Math.round(frame.x - 2)
+        y: Math.round(frame.y + 2)
+        width: Math.round(frame.width + 4)
+        height: Math.round(frame.height + 4)
+        radius: frame.radius + 2
+        scale: frame.scale
+        color: Qt.rgba(0, 0, 0, 0.10)
+        opacity: root.opacity
     }
 
     Item {
@@ -452,7 +511,7 @@ Item {
             opacity: visible ? 1.0 : 0.0
             Behavior on opacity { NumberAnimation { duration: root.durFast } }
             x: 54
-            y: root.hasBadge ? 27 : (lineCount <= 1 ? Math.round((parent.height - contentHeight) / 2) : 12)
+            y: root.hasBadge ? 27 : (root.hasCompactActions ? 10 : (lineCount <= 1 ? Math.round((parent.height - contentHeight) / 2) : 12))
             width: parent.width - 74
             text: root.displayDetail
             textFormat: Text.PlainText
@@ -467,32 +526,90 @@ Item {
             elide: Text.ElideRight
         }
 
-        // Subtle "More ↓" continuation affordance when full answer exceeds compact surface
-        Rectangle {
-            id: detailsPill
-            Accessible.role: Accessible.Button
-            Accessible.name: "Show full response"
-            Accessible.onPressAction: root.expand()
-            visible: root.isLongResponse && !root.expanded && !root.hasArtifact
-            x: parent.width - width - 16
+        // Compact contextual actions (More ↓, Copy, Stop) — zero overlap with text
+        Row {
+            id: compactBar
+            visible: root.hasCompactActions
+            x: parent.width - width - 14
             y: parent.height - height - 7
-            width: detailsText.implicitWidth + 18
-            height: 22
-            radius: 11
-            color: Qt.alpha(root.accent, detailsMouse.containsMouse ? 0.30 : 0.16)
-            Text {
-                id: detailsText
-                anchors.centerIn: parent
-                text: "More ↓"
-                color: Qt.lighter(root.accent, 1.38)
-                font { family: "Segoe UI Variable"; pixelSize: 11; weight: Font.DemiBold }
+            spacing: 6
+
+            Rectangle {
+                id: compactCopyPill
+                Accessible.role: Accessible.Button
+                Accessible.name: "Copy answer"
+                Accessible.onPressAction: root.copyRequested()
+                visible: root.isLongResponse
+                width: copyPillText.implicitWidth + 14
+                height: 22
+                radius: 11
+                color: Qt.alpha(root.accent, copyPillMouse.containsMouse ? 0.28 : 0.13)
+                Text {
+                    id: copyPillText
+                    anchors.centerIn: parent
+                    text: "Copy"
+                    color: "#e6edf8"
+                    font { family: "Segoe UI Variable"; pixelSize: 11; weight: Font.Medium }
+                }
+                MouseArea {
+                    id: copyPillMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.copyRequested()
+                }
             }
-            MouseArea {
-                id: detailsMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.expand()
+
+            Rectangle {
+                id: compactStopPill
+                Accessible.role: Accessible.Button
+                Accessible.name: "Stop"
+                Accessible.onPressAction: root.stopRequested()
+                visible: root.canStop
+                width: stopPillText.implicitWidth + 14
+                height: 22
+                radius: 11
+                color: Qt.alpha("#f36c7e", stopPillMouse.containsMouse ? 0.34 : 0.18)
+                Text {
+                    id: stopPillText
+                    anchors.centerIn: parent
+                    text: "Stop"
+                    color: "#ffd6dc"
+                    font { family: "Segoe UI Variable"; pixelSize: 11; weight: Font.DemiBold }
+                }
+                MouseArea {
+                    id: stopPillMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.stopRequested()
+                }
+            }
+
+            Rectangle {
+                id: detailsPill
+                Accessible.role: Accessible.Button
+                Accessible.name: "Show full response"
+                Accessible.onPressAction: root.expand()
+                visible: root.isLongResponse
+                width: detailsText.implicitWidth + 18
+                height: 22
+                radius: 11
+                color: Qt.alpha(root.accent, detailsMouse.containsMouse ? 0.30 : 0.16)
+                Text {
+                    id: detailsText
+                    anchors.centerIn: parent
+                    text: "More ↓"
+                    color: Qt.lighter(root.accent, 1.38)
+                    font { family: "Segoe UI Variable"; pixelSize: 11; weight: Font.DemiBold }
+                }
+                MouseArea {
+                    id: detailsMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.expand()
+                }
             }
         }
 
@@ -576,28 +693,93 @@ Item {
             id: expandedView
             visible: root.expanded && !root.interactive
             x: 54
-            y: 14
+            y: 12
             width: parent.width - 70
-            height: parent.height - 28
+            height: parent.height - 24
 
-            Flickable {
-                id: scroller
+            // Subtle context / model strip + inline search bar
+            Item {
+                id: expHeader
                 anchors.top: parent.top
                 anchors.left: parent.left
                 anchors.right: parent.right
+                height: root.searchOpen ? 28 : (root.contextTag.length > 0 ? 18 : 0)
+                visible: height > 0
+
+                Text {
+                    visible: !root.searchOpen && root.contextTag.length > 0
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.contextTag
+                    color: Qt.lighter(root.accent, 1.25)
+                    opacity: 0.78
+                    font { family: "Segoe UI Variable"; pixelSize: 11; weight: Font.DemiBold; letterSpacing: 0.5 }
+                }
+
+                Rectangle {
+                    visible: root.searchOpen
+                    anchors.fill: parent
+                    radius: 8
+                    color: "#220c111a"
+                    border.width: 1
+                    border.color: Qt.alpha(root.accent, 0.35)
+                    TextInput {
+                        id: searchInput
+                        anchors.fill: parent
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 28
+                        verticalAlignment: TextInput.AlignVCenter
+                        color: "#f2f6fc"
+                        font { family: "Segoe UI Variable"; pixelSize: 12 }
+                        clip: true
+                        onTextChanged: {
+                            root.searchQuery = text
+                            root.searchUpdated(text)
+                        }
+                        Keys.onEscapePressed: {
+                            root.searchOpen = false
+                            searchInput.clear()
+                            root.searchQuery = ""
+                            root.searchUpdated("")
+                        }
+                    }
+                    Text {
+                        visible: searchInput.text.length === 0
+                        anchors.left: parent.left
+                        anchors.leftMargin: 10
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "Find in response…"
+                        color: "#7e8a9f"
+                        font { family: "Segoe UI Variable"; pixelSize: 12 }
+                    }
+                }
+            }
+
+            Flickable {
+                id: scroller
+                anchors.top: expHeader.bottom
+                anchors.topMargin: expHeader.height > 0 ? 6 : 0
+                anchors.left: parent.left
+                anchors.right: parent.right
                 anchors.bottom: actionBar.top
-                anchors.bottomMargin: 10
-                contentWidth: width - 8
-                contentHeight: fullEdit.implicitHeight + 8
+                anchors.bottomMargin: 8
+                contentWidth: Math.max(100, width - (contentHeight > height ? 14 : 4))
+                contentHeight: fullEdit.implicitHeight + 10
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
-                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                WheelHandler {
+                    onWheel: event => {
+                        root.scrollBy(-event.angleDelta.y * 0.55)
+                        event.accepted = true
+                    }
+                }
 
                 TextEdit {
                     id: fullEdit
                     width: scroller.contentWidth
-                    text: root.effectiveFullText
-                    textFormat: TextEdit.MarkdownText
+                    text: root.fullHtml.length > 0 ? root.fullHtml : root.formatDisplayMarkdown(root.effectiveFullText)
+                    textFormat: root.fullHtml.length > 0 ? TextEdit.RichText : TextEdit.MarkdownText
                     readOnly: true
                     selectByMouse: true
                     wrapMode: TextEdit.Wrap
@@ -605,37 +787,103 @@ Item {
                     selectionColor: Qt.alpha(root.accent, 0.35)
                     selectedTextColor: "#ffffff"
                     font { family: "Segoe UI Variable"; pixelSize: 14 }
-                    Keys.onUpPressed: scroller.contentY = Math.max(0, scroller.contentY - 40)
-                    Keys.onDownPressed: scroller.contentY = Math.min(Math.max(0, scroller.contentHeight - scroller.height), scroller.contentY + 40)
+                    onLinkActivated: link => Qt.openUrlExternally(link)
+                    Keys.onUpPressed: root.scrollBy(-40)
+                    Keys.onDownPressed: root.scrollBy(40)
+                    Keys.onPressed: event => {
+                        if (event.key === Qt.Key_PageDown) { root.scrollBy(scroller.height * 0.85); event.accepted = true }
+                        else if (event.key === Qt.Key_PageUp) { root.scrollBy(-scroller.height * 0.85); event.accepted = true }
+                    }
                     Keys.onEscapePressed: root.collapse()
+                }
+
+                // Pure-QML translucent vertical scrollbar (never inherits white Windows native control chrome)
+                Item {
+                    id: vscrollTrack
+                    visible: scroller.contentHeight > scroller.height + 2
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.right: parent.right
+                    anchors.rightMargin: 1
+                    width: 8
+
+                    Rectangle {
+                        id: vscrollThumb
+                        readonly property real ratio: Math.min(1.0, scroller.height / Math.max(1, scroller.contentHeight))
+                        readonly property real maxTravel: Math.max(1, vscrollTrack.height - height)
+                        width: vscrollMouse.containsMouse || vscrollMouse.pressed ? 6 : 4
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        height: Math.max(24, Math.round(vscrollTrack.height * ratio))
+                        y: Math.round((scroller.contentY / Math.max(1, scroller.contentHeight - scroller.height)) * maxTravel)
+                        radius: width / 2
+                        color: Qt.alpha(root.accent, vscrollMouse.pressed ? 0.78 : vscrollMouse.containsMouse ? 0.56 : 0.34)
+                    }
+
+                    MouseArea {
+                        id: vscrollMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        property real dragOffset: 0
+                        onPressed: mouse => {
+                            if (mouse.y >= vscrollThumb.y && mouse.y <= vscrollThumb.y + vscrollThumb.height) {
+                                dragOffset = mouse.y - vscrollThumb.y
+                            } else {
+                                dragOffset = vscrollThumb.height / 2
+                                positionChanged(mouse)
+                            }
+                        }
+                        onPositionChanged: mouse => {
+                            if (!pressed) return
+                            let travel = Math.max(1, vscrollTrack.height - vscrollThumb.height)
+                            let frac = Math.max(0, Math.min(1, (mouse.y - dragOffset) / travel))
+                            scroller.contentY = frac * Math.max(0, scroller.contentHeight - scroller.height)
+                        }
+                    }
                 }
             }
 
-            Row {
+            Flow {
                 id: actionBar
                 anchors.bottom: parent.bottom
                 anchors.left: parent.left
+                anchors.right: parent.right
                 spacing: 6
                 Repeater {
-                    model: [
-                        { label: "Copy", act: "copy" },
-                        { label: "Read aloud", act: "read" },
-                        { label: "Save", act: "save" },
-                        { label: "Export PDF", act: "pdf" },
-                        { label: "Export Word", act: "docx" },
-                        { label: "Collapse ↑", act: "collapse" }
-                    ]
+                    model: {
+                        let base = []
+                        if (root.phase === "speaking")
+                            base.push({ label: "Stop", act: "stop" })
+                        else
+                            base.push({ label: "Read aloud", act: "read" })
+                        base.push({ label: "Copy", act: "copy" })
+                        if (root.hasCode)
+                            base.push({ label: "Copy code", act: "copy_code" })
+                        base.push({ label: root.searchOpen ? "Close find" : "Find", act: "find" })
+                        base.push({ label: "Save", act: "save" })
+                        base.push({ label: "PDF", act: "pdf" })
+                        base.push({ label: "Word", act: "docx" })
+                        base.push({ label: "Regenerate", act: "regen" })
+                        base.push({ label: "Continue", act: "cont" })
+                        base.push({ label: "Follow up", act: "follow" })
+                        base.push({ label: "Collapse ↑", act: "collapse" })
+                        return base
+                    }
                     Rectangle {
                         required property var modelData
-                        width: actText.implicitWidth + 16
-                        height: 24
-                        radius: 12
-                        color: Qt.alpha(root.accent, actMouse.containsMouse ? 0.30 : 0.14)
+                        width: actText.implicitWidth + 14
+                        height: 22
+                        radius: 11
+                        color: modelData.act === "stop"
+                            ? Qt.alpha("#f36c7e", actMouse.containsMouse ? 0.34 : 0.20)
+                            : Qt.alpha(root.accent, actMouse.containsMouse ? 0.30 : 0.14)
                         Text {
                             id: actText
                             anchors.centerIn: parent
                             text: parent.modelData.label
-                            color: parent.modelData.act === "collapse" ? Qt.lighter(root.accent, 1.4) : "#eef3fb"
+                            color: parent.modelData.act === "stop"
+                                ? "#ffd6dc"
+                                : (parent.modelData.act === "collapse" ? Qt.lighter(root.accent, 1.4) : "#eef3fb")
                             font { family: "Segoe UI Variable"; pixelSize: 11; weight: Font.Medium }
                         }
                         MouseArea {
@@ -645,11 +893,26 @@ Item {
                             cursorShape: Qt.PointingHandCursor
                             onClicked: {
                                 let a = parent.modelData.act
-                                if (a === "copy") root.copyRequested()
+                                if (a === "stop") root.stopRequested()
+                                else if (a === "copy") root.copyRequested()
+                                else if (a === "copy_code") root.copyCodeRequested()
                                 else if (a === "read") root.readAloudRequested()
+                                else if (a === "find") {
+                                    root.searchOpen = !root.searchOpen
+                                    if (root.searchOpen) {
+                                        searchInput.forceActiveFocus()
+                                    } else {
+                                        searchInput.clear()
+                                        root.searchQuery = ""
+                                        root.searchUpdated("")
+                                    }
+                                }
                                 else if (a === "save") root.saveRequested()
                                 else if (a === "pdf") root.exportRequested("pdf")
                                 else if (a === "docx") root.exportRequested("docx")
+                                else if (a === "regen") root.regenerateRequested()
+                                else if (a === "cont") root.continueRequested()
+                                else if (a === "follow") root.followUpRequested()
                                 else if (a === "collapse") root.collapse()
                             }
                         }
