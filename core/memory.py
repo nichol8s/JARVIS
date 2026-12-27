@@ -104,10 +104,11 @@ class MemoryStore:
         entries = [MemoryEntry(*r) for r in rows]
         if not tokens:
             return entries[:limit]
+        tokens = set(tokens) - {"the", "and", "is", "what", "are", "my", "me", "to", "of", "for", "this", "how", "can", "you"}
         scored: list[tuple[int, MemoryEntry]] = []
         for entry in entries:
             hay = f"{entry.category} {entry.title} {entry.content}".lower()
-            hits = sum(1 for tok in tokens if tok in hay)
+            hits = len(tokens.intersection(re.findall(r"\w+", hay)))
             if hits:
                 scored.append((hits, entry))
         scored.sort(key=lambda pair: (pair[0], pair[1].updated_at), reverse=True)

@@ -33,6 +33,8 @@ class Tool:
             value = args[key]
             if isinstance(rule, range):
                 valid = type(value) is int and value in rule
+            elif rule is bool:
+                valid = type(value) is bool
             else:
                 allow_empty = has_default and param.default == ""
                 valid = (
@@ -74,6 +76,8 @@ class Registry(dict):
                     k: (
                         "string"
                         if rule is str
+                        else "boolean"
+                        if rule is bool
                         else f"integer {rule.start}..{rule.stop - 1}"
                         if isinstance(rule, range)
                         else list(rule)

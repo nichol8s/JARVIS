@@ -1,5 +1,10 @@
 import logging
-from providers.models import choose
+from providers.models import choose, ProviderManager
+from providers.lifecycle import engine
+from providers.speech_queue import SpeechQueue
+from core.metrics import trace, mark, elapsed, current, record
+from time import perf_counter
+from uuid import uuid4
 import sys
 import win32gui
 import win32con
@@ -22,7 +27,7 @@ from PySide6.QtWidgets import QMessageBox, QDialog, QPlainTextEdit, QVBoxLayout
 from PySide6.QtCore import Signal, QProcess
 from core.agent import audit, Failure
 from providers.tts import create_tts, prepare_speech
-from ui.voice import listen, Sapi, listen_for_stop
+from ui.voice import listen, listen_for_stop
 
 HERE = Path(__file__).parent
 
@@ -114,8 +119,14 @@ class HitZone(QWidget):
 
 
 class Desktop(QObject):
+    mode_changed = Signal(str)
     approval = Signal(object)
     copilot_ready = Signal(str, str, str, bool)
+    highlight_requested = Signal(object, str, str)
+    cursor_requested = Signal(object, str, str, bool, int)
+    cursor_sync_requested = Signal(object, str, str, bool, int, int, object, object)
+    cursor_pulse_requested = Signal(str)
+    status_requested = Signal(str)
     paused = False
     pending = None
 
@@ -224,6 +235,7 @@ class Desktop(QObject):
             self.prefs.microphone,
             engine=self.prefs.engine,
             quality=self.prefs.quality,
+            endpoint_frames=self.prefs.endpoint_frames,
         )
 
     def drop(self, url):
@@ -274,6 +286,34 @@ class Desktop(QObject):
         self.panel.listenAgain.connect(self.follow_up)
         self.panel.hitRectChanged.connect(self.mask)
         self.hit_zone = HitZone(self._handle_hit_click)
+        from tools.highlight import HighlightOverlay
+
+        self.highlight = HighlightOverlay(self.prefs.accent)
+        self.highlight_requested.connect(self._apply_highlight, Qt.QueuedConnection)
+        from tools.ai_cursor import AICursorOverlay
+
+        self.ai_cursor = AICursorOverlay(
+            accent=self.prefs.accent,
+            show_label=getattr(self.prefs, "ai_cursor_label", True),
+            speed=getattr(self.prefs, "ai_cursor_speed", "Normal"),
+        )
+        self.cursor_requested.connect(self._apply_cursor, Qt.QueuedConnection)
+        self.cursor_sync_requested.connect(self._apply_cursor_sync, Qt.QueuedConnection)
+        self.cursor_pulse_requested.connect(self._apply_cursor_pulse, Qt.QueuedConnection)
+        self.status_requested.connect(self._apply_status, Qt.QueuedConnection)
+        if hasattr(self.backend.agent, "desktop_agent"):
+            da = self.backend.agent.desktop_agent
+            da.on_highlight = (
+                lambda bounds, label, mode: self.highlight_requested.emit(bounds, label, mode)
+            )
+            da.on_cursor = (
+                lambda bounds, label, mode, pulse, hwnd: self.cursor_requested.emit(bounds, label, mode, bool(pulse), int(hwnd or 0))
+            )
+            da.cursor.profile = getattr(self.prefs, "execution_profile", "Visual")
+            da.cursor.visual_execution = bool(getattr(self.prefs, "visual_execution", True))
+            da.cursor.on_move = lambda b, l, m, p, h, d, ev, cev: self.cursor_sync_requested.emit(b, l, m, bool(p), int(h or 0), int(d), ev, cev)
+            da.cursor.on_pulse = lambda kind: self.cursor_pulse_requested.emit(str(kind))
+            da.cursor.on_status = lambda label: self.status_requested.emit(str(label))
         self.copilot_view = view("CopilotMenu", self.prefs.top)
         self.copilot_view.resize(400, 410)
         self.copilot_panel = self.copilot_view.rootObject()
@@ -304,7 +344,30 @@ class Desktop(QObject):
         self.menu = QMenu()
         self.menu.addAction("Activate JARVIS", self.toggle)
         self.menu.addAction("Text command", self.text)
+        self.deep_action = self.menu.addAction("Activate OVERDRIVE")
+        self.deep_action.triggered.connect(self.switch_mode)
+        self.mode_changed.connect(self.show_mode)
         self.menu.addAction("Desktop Copilot", self.open_copilot)
+        mode_menu = self.menu.addMenu("Desktop Mode")
+        self._mode_actions = {}
+        for _mode_label in ("Guide", "Preview", "Action"):
+            act = mode_menu.addAction(_mode_label)
+            act.setCheckable(True)
+            act.setChecked(getattr(self.prefs, "default_interaction_mode", "Guide").lower() == _mode_label.lower())
+            act.triggered.connect(lambda checked=False, m=_mode_label: self.set_desktop_mode(m))
+            self._mode_actions[_mode_label] = act
+        self.menu.addAction("Emergency Stop", self.emergency_stop)
+        self._pause_wf_action = self.menu.addAction("Pause Workflow")
+        self._pause_wf_action.setCheckable(True)
+        self._pause_wf_action.triggered.connect(self.toggle_workflow_pause)
+        profile_menu = self.menu.addMenu("Execution Profile")
+        self._profile_actions = {}
+        for _prof in ("Fast", "Visual", "Teaching"):
+            pact = profile_menu.addAction(_prof)
+            pact.setCheckable(True)
+            pact.setChecked(getattr(self.prefs, "execution_profile", "Visual") == _prof)
+            pact.triggered.connect(lambda checked=False, pr=_prof: self.set_execution_profile(pr))
+            self._profile_actions[_prof] = pact
         self.copilot_paused = self.menu.addAction("Pause Copilot")
         self.copilot_paused.setCheckable(True)
         self.copilot_paused.setChecked(not getattr(self.prefs, "copilot_enabled", True))
@@ -330,6 +393,30 @@ class Desktop(QObject):
         self.apply_ui()
         QApplication.instance().aboutToQuit.connect(self.shutdown)
 
+    def switch_mode(self):
+        if not engine.begin():
+            self.deep_action.setText("OVERDRIVE - stopping after current operation")
+            return
+        self.show_mode(engine.state)
+        self._copilot_stop.set()
+        if self.bus.state in (S.THINKING, S.EXECUTING, S.SPEAKING):
+            self.stop_action()
+        api = ProviderManager(self.settings.host)
+        Thread(target=engine.switch, args=(api, self.prefs, self.settings.model,
+               self.mode_changed.emit), daemon=False).start()
+
+    @Slot(str)
+    def show_mode(self, state):
+        label = {"OFF": "Activate OVERDRIVE", "READY": "Exit OVERDRIVE - ONLINE",
+                 "ERROR": "Retry OVERDRIVE cleanup" if engine.owned else "Retry OVERDRIVE"}.get(
+                    state, f"OVERDRIVE {state} - Cancel")
+        self.panel.setProperty("overdriveOnline", state == "READY")
+        self.deep_action.setText(label)
+        self.tray.setToolTip(f"JARVIS - OVERDRIVE {state}")
+        if state in ("READY", "OFF", "ERROR", "INITIALIZING"):
+            detail = engine.error + " Check free RAM, loaded models and Ollama CUDA logs. Try disabling Flash Attention." if state == "ERROR" else engine.model if state != "OFF" else self.settings.model
+            self.tray.showMessage("OVERDRIVE " + state, detail)
+
     def apply_backend(self):
         previous = getattr(self, "backend", None)
         self.settings = replace(
@@ -344,8 +431,37 @@ class Desktop(QObject):
             self.backend.history.extend(previous.history)
             self.backend.last_answer = previous.last_answer
             self.backend.agent = previous.agent
+        if previous is None:
+            from core.desktop_agent import InteractionMode
+
+            try:
+                self.backend.agent.desktop_agent.mode = InteractionMode(
+                    str(self.prefs.default_interaction_mode or "GUIDE").upper()
+                )
+            except ValueError:
+                self.backend.agent.desktop_agent.mode = InteractionMode.GUIDE
+            if self.prefs.freefall_path:
+                self.backend.agent.freefall.source_path = Path(self.prefs.freefall_path)
         self.backend.agent.ask = self.ask
         self.backend.agent.prefs = self.prefs
+        if not hasattr(self, "realtime"):
+            from core.realtime import RealtimeHub
+
+            self.realtime = RealtimeHub()
+            self.realtime.watcher.own_hwnds = lambda: set(getattr(self.backend.agent.screen, "own_hwnds", ()) or ())
+            self.realtime.watcher.on_change = lambda h, app, title: (
+                self.realtime.proactive.inspect_window_change(app, title)
+            )
+            self.realtime.proactive.on_notice = lambda msg: (
+                self.tray.showMessage("JARVIS", msg) if hasattr(self, "tray") else None
+            )
+        self.realtime.configure(
+            live_conversation=bool(getattr(self.prefs, "live_conversation", True)),
+            conversation_timeout_s=int(getattr(self.prefs, "conversation_timeout_s", 25)),
+            live_screen_awareness=bool(getattr(self.prefs, "live_screen_awareness", False)),
+            screen_poll_ms=int(getattr(self.prefs, "screen_poll_ms", 500)),
+            proactive_assistance=bool(getattr(self.prefs, "proactive_assistance", False)),
+        )
 
     def position_cap(self, expanded=False):
         screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
@@ -384,7 +500,8 @@ class Desktop(QObject):
         self.panel.setProperty("expanded", False)
         self.position_cap(expanded=False)
         self.mask()
-        self.timer.start(self.prefs.follow * 1000)
+        if self.bus.state not in (S.THINKING, S.EXECUTING):
+            self.timer.start(self.prefs.follow * 1000)
 
     def update_search(self, term):
         self._sync_rich_response(term or "")
@@ -430,11 +547,14 @@ class Desktop(QObject):
         text = self.panel.property("effectiveFullText") or self.panel.property("detail") or ""
         if not text:
             return
+        query = getattr(self, "_last_query", "").strip()
+        self.worker(lambda send, stop: self._export(fmt, text, query, send, stop))
+
+    def _export(self, fmt, text, query, send, stop):
         try:
             from tools.artifacts import ArtifactEngine, _safe_stem
 
             engine = ArtifactEngine()
-            query = getattr(self, "_last_query", "").strip()
             base_title = _safe_stem(query or "Jarvis Note", default="Jarvis Note")[:48]
             title = base_title
             candidate = engine.resolve_destination(fmt, title, folder="Desktop")
@@ -443,26 +563,155 @@ class Desktop(QObject):
                 title = f"{base_title} ({counter})"
                 candidate = engine.resolve_destination(fmt, title, folder="Desktop")
                 counter += 1
+            if stop.is_set():
+                return
             info = engine.create(fmt, title, text, folder="Desktop", ask=self.ask)
-            self.set_artifact(info)
-            self.collapse_response()
+            if not Path(info["path"]).is_file():
+                raise FileNotFoundError
+            send("exported", info)
         except Exception as exc:
             logging.warning("export_failed type=%s", type(exc).__name__)
-            self.panel.setProperty("detail", f"Export failed: {exc}")
+            send("export_failed", "Export failed. Check the destination and file permissions.")
+
+    def review_desktop_plan(self, plan):
+        self.timer.stop()
+        box = QMessageBox()
+        self.plan_dialog = box
+        box.setWindowTitle("JARVIS  /  Preview")
+        box.setTextFormat(Qt.PlainText)
+        box.setText(self.backend.agent.desktop_agent.format_preview(plan))
+        confirm = box.addButton("Confirm", QMessageBox.AcceptRole)
+        edit = box.addButton("Edit", QMessageBox.ActionRole)
+        box.setDefaultButton(box.addButton("Cancel", QMessageBox.RejectRole))
+
+        def finished(_):
+            self.plan_dialog = None
+            desktop = self.backend.agent.desktop_agent
+            if desktop.pending is plan:
+                if box.clickedButton() == confirm:
+                    restore_focus(plan.hwnd, self.own_hwnds())
+                    QTimer.singleShot(80, lambda: self.submit(f"confirm plan {plan.ticket}"))
+                else:
+                    desktop.clear_pending()
+                    if box.clickedButton() == edit:
+                        self.text()
+                        self.panel.editCommand(plan.goal)
+            box.deleteLater()
+
+        box.finished.connect(finished)
+        QTimer.singleShot(120000, box, box.reject)
+        box.open()
+
+    @Slot(object, str, str, bool, int, int, object, object)
+    def _apply_cursor_sync(self, bounds, label, mode, pulse, hwnd, duration_ms, arrived_ev, cancel_ev):
+        if not hasattr(self, "ai_cursor") or not bounds or not getattr(self.prefs, "ai_cursor_enabled", True):
+            if arrived_ev is not None:
+                arrived_ev.set()
+            return
+        self.ai_cursor.demonstrate(
+            bounds,
+            label,
+            mode=mode,
+            pulse=pulse,
+            hwnd=hwnd,
+            duration_ms=duration_ms,
+            arrival_event=arrived_ev,
+            cancel_event=cancel_ev,
+        )
+
+    @Slot(str)
+    def _apply_cursor_pulse(self, kind):
+        if hasattr(self, "ai_cursor") and getattr(self.prefs, "ai_cursor_enabled", True):
+            self.ai_cursor.pulse_now(kind)
+
+    @Slot(str)
+    def _apply_status(self, label):
+        if self.bus.state in (S.THINKING, S.EXECUTING) and not getattr(self, "partial", ""):
+            self.panel.setProperty("detail", label)
+
+    @Slot(object, str, str, bool, int)
+    def _apply_cursor(self, bounds, label, mode, pulse, hwnd):
+        if not hasattr(self, "ai_cursor"):
+            return
+        if not bounds or not getattr(self.prefs, "ai_cursor_enabled", True):
+            self.ai_cursor.cancel()
+            return
+        self.ai_cursor.demonstrate(bounds, label, mode=mode, pulse=pulse, hwnd=hwnd)
+
+    @Slot(object, str, str)
+    def _apply_highlight(self, bounds, label, mode):
+        if not hasattr(self, "highlight"):
+            return
+        if not bounds or not getattr(self.prefs, "highlight_enabled", True):
+            self.highlight.clear()
+            return
+        visible = self.highlight.show_target(bounds, label, mode=mode, accent=self.prefs.accent)
+        if visible:
+            self.highlight.track_window(self.backend.agent.screen.target)
+        self.backend.agent.desktop_agent.checks["Guide overlay"] = "Displayed" if visible else "Failed"
+
+    def toggle_workflow_pause(self, paused):
+        if hasattr(self.backend.agent, "desktop_agent"):
+            ev = self.backend.agent.desktop_agent.cursor.pause_event
+            ev.clear() if paused else ev.set()
+
+    def set_execution_profile(self, profile):
+        self.prefs.execution_profile = profile
+        self.prefs.visual_execution = profile != "Fast"
+        self.prefs.save()
+        if hasattr(self.backend.agent, "desktop_agent"):
+            cur = self.backend.agent.desktop_agent.cursor
+            cur.profile = profile
+            cur.visual_execution = profile != "Fast"
+        for name, act in getattr(self, "_profile_actions", {}).items():
+            act.setChecked(name == profile)
+        self.tray.showMessage("JARVIS", f"Execution profile set to {profile}.")
+
+    def set_desktop_mode(self, mode_label):
+        self.prefs.default_interaction_mode = mode_label
+        self.prefs.save()
+        if hasattr(self.backend.agent, "desktop_agent"):
+            self.backend.agent.desktop_agent.set_mode(mode_label)
+        for name, act in getattr(self, "_mode_actions", {}).items():
+            act.setChecked(name == mode_label)
+        self.tray.showMessage("JARVIS", f"Desktop mode set to {mode_label.upper()}.")
+
+    def emergency_stop(self):
+        """Cancel queued actions, stop speech, clear highlights, and abort pending desktop plans."""
+        self.stop.cancel_requested = perf_counter()
+        self.stop.set()
+        self._copilot_stop.set()
+        if hasattr(self, "highlight"):
+            self.highlight.clear()
+        if hasattr(self, "ai_cursor"):
+            self.ai_cursor.cancel()
+        if hasattr(self, "realtime"):
+            self.realtime.cancel_all()
+        if hasattr(self.backend.agent, "desktop_agent"):
+            self.backend.agent.desktop_agent.clear_pending()
+        self.stop_action()
+        self.tray.showMessage("JARVIS", "Emergency stop activated. Pending actions cancelled.")
 
     def stop_action(self):
+        self.backend.agent.desktop_agent.clear_pending()
+        self.stop.cancel_requested = perf_counter()
         self.stop.set()
+        if hasattr(self, "highlight"):
+            self.highlight.clear()
+        if hasattr(self, "ai_cursor"):
+            self.ai_cursor.cancel()
         self.bus.session += 1
         state = self.bus.state
         if state == S.SPEAKING:
             answer = getattr(self.backend, "last_answer", "") or self.panel.property("effectiveFullText") or ""
             self.bus.move(S.SUCCESS, answer)
-            if not self.panel.property("expanded"):
+            if not self.panel.property("expanded") and not self.panel.property("isLongResponse") and not self.backend.agent.desktop_agent.pending:
                 self.timer.start(self.prefs.follow * 1000)
         elif state in (S.THINKING, S.EXECUTING):
-            if self.partial.strip():
+            if getattr(self, "partial", "").strip():
                 self.backend.last_answer = self.partial
                 self.panel.setProperty("fullText", self.partial)
+                self._sync_rich_response()
                 self.bus.move(S.SUCCESS, self.partial)
             else:
                 self.bus.move(S.READY, "Cancelled.")
@@ -470,6 +719,9 @@ class Desktop(QObject):
         self.mask()
 
     def handle_escape(self):
+        if self.bus.state in (S.THINKING, S.EXECUTING):
+            self.emergency_stop()
+            return
         if self.panel.property("expanded"):
             self.collapse_response()
             return
@@ -496,7 +748,12 @@ class Desktop(QObject):
         if not info:
             self.panel.setProperty("artifactPath", "")
             return
-        self.panel.setProperty("artifactPath", str(info.get("path", "")))
+        path = Path(info.get("path", ""))
+        if not path.is_file():
+            self.panel.setProperty("artifactPath", "")
+            self.tray.showMessage("JARVIS", "The generated file is no longer available.")
+            return
+        self.panel.setProperty("artifactPath", str(path.resolve()))
         self.panel.setProperty("artifactFormat", str(info.get("format", "")).upper())
         self.panel.setProperty("artifactTitle", str(info.get("name", "")))
         self.panel.setProperty("artifactMeta", str(info.get("meta", "")))
@@ -557,6 +814,10 @@ class Desktop(QObject):
         hwnds = {int(self.cap.winId()), int(self.edge.winId()), int(self.orb.winId())}
         if hasattr(self, "hit_zone") and self.hit_zone.isVisible():
             hwnds.add(int(self.hit_zone.winId()))
+        if hasattr(self, "highlight") and self.highlight.isVisible():
+            hwnds.add(int(self.highlight.winId()))
+        if hasattr(self, "ai_cursor") and self.ai_cursor.isVisible():
+            hwnds.add(int(self.ai_cursor.winId()))
         if hasattr(self, "copilot_view") and self.copilot_view.isVisible():
             hwnds.add(int(self.copilot_view.winId()))
         return hwnds
@@ -791,6 +1052,16 @@ class Desktop(QObject):
         self.orb.setVisible(self.prefs.style in ("Both", "Floating Orb"))
         self.orb.rootObject().setProperty("contextAvailable", getattr(self.prefs, "copilot_enabled", True))
         self.preview(self.prefs)
+        if hasattr(self, "ai_cursor"):
+            self.ai_cursor.configure(
+                enabled=getattr(self.prefs, "ai_cursor_enabled", True),
+                accent=self.prefs.accent,
+                show_label=getattr(self.prefs, "ai_cursor_label", True),
+                speed=getattr(self.prefs, "ai_cursor_speed", "Normal"),
+            )
+        if hasattr(self.backend.agent, "desktop_agent"):
+            self.backend.agent.desktop_agent.cursor.profile = getattr(self.prefs, "execution_profile", "Visual")
+            self.backend.agent.desktop_agent.cursor.visual_execution = bool(getattr(self.prefs, "visual_execution", True))
         if not self.keys.command(self.prefs.command, self.text):
             self.tray.showMessage("Jarvis", "Command shortcut busy.")
         if not self.keys.copilot(getattr(self.prefs, "copilot_shortcut", "Ctrl+Alt+K"), self.open_copilot):
@@ -854,6 +1125,9 @@ class Desktop(QObject):
 
     def shutdown(self):
         self.closing = True
+        if engine.state != "OFF" and engine.begin() and engine.owned:
+            Thread(target=engine.switch, args=(ProviderManager(self.settings.host),
+                   replace(self.prefs, prewarm=False), self.settings.model), daemon=False).start()
         self._copilot_stop.set()
         self.stop.set()
         for worker in self.workers:
@@ -866,6 +1140,16 @@ class Desktop(QObject):
             self.bridge = None
         if hasattr(self, "hit_zone"):
             self.hit_zone.close()
+        if hasattr(self, "highlight"):
+            self.highlight.clear()
+            self.highlight.close()
+        if hasattr(self, "ai_cursor"):
+            self.ai_cursor.cancel()
+            self.ai_cursor.close()
+        if hasattr(self, "realtime"):
+            self.realtime.shutdown()
+        if hasattr(self.backend.agent, "freefall"):
+            self.backend.agent.freefall.close()
         self.backend.agent.screen.clear()
         if self.backend.agent.browser:
             self.backend.agent.browser.close()
@@ -981,6 +1265,9 @@ class Desktop(QObject):
         self.worker(self.capture)
 
     def dismiss(self):
+        self.backend.agent.desktop_agent.clear_pending()
+        if getattr(self, "plan_dialog", None):
+            self.plan_dialog.reject()
         if not self.bus.move(S.DEACTIVATING):
             return
         if self.pending:
@@ -992,6 +1279,10 @@ class Desktop(QObject):
         self.keys.escape(False)
         self.timer.stop()
         self.stop.set()
+        if hasattr(self, "highlight"):
+            self.highlight.clear()
+        if hasattr(self, "ai_cursor"):
+            self.ai_cursor.cancel()
         QTimer.singleShot(380, self.hide)
 
     def hide(self):
@@ -1003,11 +1294,13 @@ class Desktop(QObject):
         self.orb.setVisible(self.prefs.style in ("Both", "Floating Orb"))
         self.watch()
 
-    def worker(self, fn, interruptible=False):
+    def worker(self, fn, interruptible=False, request_id=None):
         self.stop.set()
         self.stop = stop = Event()
         self.bus.session += 1
         ticket = self.bus.session
+        correlation = request_id or uuid4().hex
+        self.correlation = correlation
 
         def send(kind, value=None):
             if not stop.is_set():
@@ -1015,7 +1308,13 @@ class Desktop(QObject):
 
         def work():
             try:
-                fn(send, stop)
+                with trace(self.prefs.telemetry, correlation):
+                    mark(session=ticket)
+                    try:
+                        fn(send, stop)
+                    finally:
+                        if hasattr(stop, "cancel_requested"):
+                            mark(cancelled=True, cancellation_ms=elapsed(stop.cancel_requested))
             except ProviderError as exc:
                 send("error", str(exc))
             except Exception as exc:
@@ -1040,65 +1339,140 @@ class Desktop(QObject):
         worker.start()
 
     @Slot(str)
-    def submit(self, query):
+    def submit(self, query, voice_ticket=None):
+        submitted = perf_counter()
         foreground=win32gui.GetForegroundWindow()
         if foreground and foreground not in self.own_hwnds():
             self.backend.agent.screen.target=foreground
-        if query.lower().rstrip(".") in ("stop", "cancel", "never mind", "/exit"):
+        elif isinstance(self.origin, int) and self.origin and win32gui.IsWindow(self.origin) and self.origin not in self.own_hwnds():
+            self.backend.agent.screen.target = self.origin
+        self.backend.agent.screen.set_own_hwnds(self.own_hwnds())
+        import re as _re
+        low_q = _re.sub(r"^(?:jarvis[ ,]+|actually[, ]+|please )+", "", query.strip(), flags=_re.I).lower().rstrip(".?!")
+        if low_q in ("stop talking", "stop speaking", "be quiet", "quiet", "hush"):
+            self.stop_action()
+            return
+        if low_q in ("forget that", "never mind", "drop that", "ignore that"):
+            self.backend.agent.desktop_agent.clear_pending()
+            if self.bus.state in (S.THINKING, S.EXECUTING, S.SPEAKING):
+                self.stop_action()
+            else:
+                self.bus.move(S.READY, "Okay, dropped that.")
+                self.timer.start(2200)
+            return
+        if query.lower().rstrip(".") in ("stop", "stop the current operation", "cancel", "never mind", "/exit"):
             self.dismiss()
             return
+        if engine.state not in ("READY", "OFF", "ERROR"):
+            self.tray.showMessage("OVERDRIVE", "Switch in progress. Retry when ready.")
+            self.bus.move(S.READY, "Switch in progress. Retry when ready.")
+            return
+        if self.bus.state in (S.THINKING, S.EXECUTING):
+            self.tray.showMessage("JARVIS", "Stop the current task before starting another.")
+            return
+        pending_plan = self.backend.agent.desktop_agent.pending
+        if pending_plan and not query.lower().strip().startswith(("confirm plan", "cancel plan")):
+            self.backend.agent.desktop_agent.clear_pending()
         self._last_query = query
         self.panel.setProperty("expanded", False)
         self.panel.setProperty("fullText", "")
         self.set_artifact(None)
         self.position_cap(expanded=False)
         self.exit_interactive(restore=True)
-        if not self.bus.move(S.THINKING, "Thinking…"):
+        if not self.bus.move(S.THINKING, "Understanding…"):
             return
         self.timer.stop()
+        acknowledgement = elapsed(submitted)
         # Commit history only on the GUI thread after a completed current request.
-        task = Assistant(self.settings, self.backend.provider)
-        task.agent = self.backend.agent
-        task.last_answer = getattr(self.backend, "last_answer", "")
-        task.history.extend(self.backend.history)
+        from copy import copy
+        task = copy(self.backend)
+        task.history = self.backend.history.copy()
+
         self.partial = ""
+        self._last_rich_update = 0
+        self._stream_actions = False
+        self.panel.setProperty("contextTag", "")
 
         def ask(send, stop):
+            mark(ui_ack_ms=acknowledgement, worker_start_ms=elapsed(submitted))
             task.provider = Ollama(task.settings.host, task.settings.model, stop.is_set)
 
             def tool(label):
+                stage = label.split(" · ")[0]
+                record("stages", stage=stage, since_submit_ms=elapsed(submitted))
                 if stop.is_set():
                     raise InterruptedError
+                if label in ("Preparing model", "Generating answer"):
+                    send("progress", label)
+                    return
                 send("tool", label)
+                if label.split(" · ")[0] in ("Opening application", "Opening YouTube", "Searching YouTube"):
+                    speech.feed(label.split(" · ")[0] + ". ")
 
             parts = []
             if stop.is_set():
                 return
-            for part in task.reply(query, tool, self.prefs.launch, stop):
-                if stop.is_set():
-                    return
-                if isinstance(part, Failure):
-                    send("error", str(part))
-                    return
-                parts.append(part)
-                send("token", part)
-            send("answer", ("".join(parts), task.history))
+            speech = SpeechQueue(self.prefs, stop)
+            pending = []
+            last_emit = perf_counter()
+            start = perf_counter()
+            try:
+                for part in task.reply(query, tool, self.prefs.launch, stop):
+                    if stop.is_set():
+                        return
+                    if isinstance(part, Failure):
+                        mark(error="tool_failure")
+                        send("error", str(part))
+                        return
+                    if not parts:
+                        mark(perceived_latency_ms=elapsed(start))
+                    parts.append(part)
+                    pending.append(part)
+                    if len(parts) == 1 or elapsed(last_emit) >= 32:
+                        send("token", "".join(pending))
+                        pending.clear()
+                        last_emit = perf_counter()
+                    speech.feed(part)
+                if pending:
+                    send("token", "".join(pending))
+                speech.feed("", final=True)
+                if task.agent.last_artifact and speech.mode == "Adaptive" and speech.sent:
+                    speech.notify_verified()
+                model = (current.get() or {}).get("model", "")
+                send("completed", ("".join(parts), task.history, model, speech.sent))
+                if task.export_error:
+                    send("export_warning", task.export_error)
+            finally:
+                speech.close()
+                mark(**speech.metrics)
+            if speech.sent:
+                send("spoken", "")
 
-        self.worker(ask, True)
+        self.worker(ask, True, request_id=voice_ticket)
 
     @Slot(int, str, object)
     def receive(self, ticket, kind, value):
         if ticket != self.bus.session:
             return
-        if kind in ("answer", "error", "spoken", "interrupt"):
+        if kind in ("completed", "error", "spoken", "interrupt"):
             self.panel.setProperty("observing", False)
             self.panel.setProperty("workingBias", 0.0)
             self.edge.rootObject().setProperty("workingBias", 0.0)
             self.sync_mode()
-        if kind == "interrupt":
-            self.dismiss()
+        if kind == "exported":
+            self.set_artifact(value)
+            self.collapse_response()
+        elif kind == "export_warning":
+            self.tray.showMessage("JARVIS", value)
+        elif kind == "export_failed":
+            self.tray.showMessage("JARVIS", value)
+        elif kind == "interrupt":
+            self.stop_action()
+        elif kind == "progress" and self.bus.state == S.THINKING:
+            if not self.partial:
+                self.panel.setProperty("detail", value)
         elif kind == "tool":
-            obs = value.startswith(("Screen context", "Observe window"))
+            obs = value.startswith(("Screen context", "Observe window", "Analyzing interface", "Observing"))
             self.panel.setProperty("observing", obs)
             self.orb.rootObject().setProperty("observing", obs)
             bias = self.context_bias
@@ -1112,45 +1486,53 @@ class Desktop(QObject):
                 self.bus.move(S.EXECUTING, value)
         elif kind == "token":
             self.partial += value
-            if self.bus.state == S.THINKING:
+            if self.bus.state in (S.THINKING, S.EXECUTING):
                 self.panel.setProperty("fullText", self.partial)
                 self.panel.setProperty("detail", self.partial)
-        elif kind == "answer":
-            self.stop.set()
-            answer, history = value
+                if self.panel.property("expanded") and elapsed(self._last_rich_update) > 200:
+                    self._sync_rich_response()
+                    self._last_rich_update = perf_counter()
+                if not self._stream_actions and self.panel.property("isLongResponse"):
+                    self._stream_actions = True
+                    self.mask()
+        elif kind == "completed":
+            answer, history, model, speaking = value
+            if not speaking:
+                self.stop.set()
             if self.prefs.history:
                 self.backend.history = history
             self.backend.last_answer = answer
             self.panel.setProperty("fullText", answer)
-            self.panel.setProperty("contextTag", f"{self.settings.model} · Local")
+            self.panel.setProperty("contextTag", f"{model} · Local" if model else "Local")
             self._sync_rich_response("")
             artifact = getattr(self.backend.agent, "last_artifact", None)
             if artifact:
+                if self.panel.property("expanded"):
+                    self.collapse_response()
                 self.set_artifact(artifact)
                 self.backend.agent.last_artifact = None
             else:
                 self.set_artifact(None)
             self.bus.move(S.SUCCESS, answer)
-            if self.panel.property("isLongResponse") and any(
+            if not artifact and self.panel.property("isLongResponse") and any(
                 k in (getattr(self, "_last_query", "").lower())
                 for k in ("show more", "full answer", "open details", "in detail", "teach me")
             ):
                 self.expand_response()
-            if not self.prefs.mute and getattr(self.prefs, "speak_auto", True):
-                spoken = prepare_speech(
-                    answer,
-                    summaries_only=getattr(self.prefs, "speak_summaries", True),
-                )
-                tts = create_tts(self.prefs)
-                self.worker(lambda send, stop: tts.speak(spoken, send, stop), True)
-            elif not self.panel.property("expanded"):
+            plan = self.backend.agent.desktop_agent.pending
+            if plan and plan.ticket in answer:
+                self.review_desktop_plan(plan)
+                return
+            if speaking:
+                self.bus.move(S.SPEAKING, answer)
+            elif not self.panel.property("expanded") and not self.panel.property("isLongResponse"):
                 self.timer.start(self.prefs.follow * 1000)
         elif kind == "speaking":
             self.bus.move(S.SPEAKING, getattr(self.backend, "last_answer", value) or value)
         elif kind == "spoken":
             self.stop.set()
             self.bus.move(S.SUCCESS, getattr(self.backend, "last_answer", value) or value)
-            if not self.panel.property("expanded"):
+            if not self.panel.property("expanded") and not self.panel.property("isLongResponse") and not self.backend.agent.desktop_agent.pending:
                 self.timer.start(self.prefs.follow * 1000)
         elif kind == "wake":
             self.activate()
@@ -1167,14 +1549,15 @@ class Desktop(QObject):
             else:
                 self.bus.move(S.TRANSCRIBING, value)
         elif kind == "review":
-            self.panel.setProperty("interactive", False)
+            self.panel.setProperty("interactive", True)
             self.bus.move(S.READY, "")
             self.panel.suggest(value)
             self.mask()
             self.timer.stop()
         elif kind == "query":
             if value:
-                self.submit(value)
+                self.backend.agent.desktop_agent.checks["Voice recognition"] = "Transcript received"
+                self.submit(value, self.correlation)
             else:
                 self.bus.move(S.READY, "No speech detected. Ask Jarvis…")
         elif kind == "error":
@@ -1195,6 +1578,11 @@ class Desktop(QObject):
 def run(settings, show=False):
     app = QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
+    from PySide6.QtCore import QLockFile, QStandardPaths
+    lock = QLockFile(str(Path(QStandardPaths.writableLocation(QStandardPaths.TempLocation)) / "jarvis-aurora.lock"))
+    if not lock.tryLock(0):
+        print("JARVIS is already running. Use its tray icon or text shortcut.")
+        return 1
     app.desktop = Desktop(settings)
     if show:
         QTimer.singleShot(0, app.desktop.text)

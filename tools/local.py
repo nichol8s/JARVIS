@@ -150,9 +150,20 @@ def launch(name: str, url: str | None = None) -> str:
                 continue
             path = Path(os.environ[root]) / relative
             if path.is_absolute() and path.is_file():
+                if name == "calculator":
+                    from tools.calculator import open_window
+                    open_window(path)
+                    return "Calculator window verified."
                 subprocess.Popen([str(path)] + ([url] if url else []), shell=False)
                 return f"Sent the website to {name}." if url else f"Started {name}."
         return f"I couldn't find {name} in the standard installation locations."
+    if name == "paint":
+        import shutil
+
+        exe_paint = shutil.which("mspaint.exe")
+        if exe_paint:
+            subprocess.Popen([exe_paint], shell=False)
+            return "Started paint."
     discovered = discover_apps()
     key = _clean_app_name(name)
     exe = discovered.get(key)

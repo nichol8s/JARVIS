@@ -1,17 +1,18 @@
 # Changelog
 
-## Unreleased (`feature/gemini-development`)
+## Unreleased — Real-Time Intelligence & Reliable Visual Computer Use
 
 ### Fixed
-- **State machine lock on follow-up queries (`core/events.py`)**: Permitted `SPEAKING -> THINKING/EXECUTING` and `EXECUTING -> THINKING` transitions so submitting a second question while speech plays no longer gets silently dropped.
-- **White scrollbar rectangle & compact clipping (`ui/Capsule.qml`, `ui/desktop.py`)**: Replaced default system `ScrollBar` with a pure-QML translucent dark-glass scrollbar, removed `setMask` clipping that hid compact long-answer cards, moved compact action click-catching to an unclipped non-activating `HitZone`, aligned compact shadow scaling, and fixed `d.text()` size reset when expanded.
-- **Escape & speech interruption lifecycle (`ui/desktop.py`)**: Global `Escape` collapses an expanded panel before dismissing; `Stop` pill / Escape during speaking stops TTS cleanly while keeping the written answer intact.
-- **Repeated export collision (`ui/desktop.py`)**: Auto-increments export titles (`(2)`, `(3)`) and passes confirmation handler so saving/exporting multiple notes never fails with overwrite errors.
-- **Search highlighting inside inline code (`ui/markdown.py`)**: Highlights matching terms inside inline code and rendered math expressions.
+- **Natural-language compound routing (`core/assistant.py`, `core/skills.py`, `core/agent.py`, `tools/registry.py`)**: Stopped single-target allowlist rejection (`"That isn't an approved app or site."`) from firing on compound commands like `"Jarvis, open Downloads, find the latest PDF and open it."`. Added `bool` validation to `Tool.validate()`, wake-word handling in multi-step fallback, spoken-number normalization, and preserved shell/URI/`SHELL_BLOCKLIST` denials.
+- **Calculator zombie-frame handling (`tools/calculator.py`)**: Filtered out empty 7-descendant `ApplicationFrameHost` Calculator stubs so JARVIS always selects or launches a hydrated Standard Calculator window (`17 × 23 = 391`, 7/7 buttons `before_act=True`).
+- **Paint control truncation & observe loops (`core/autonomous_loop.py`, `tools/local.py`)**: Prioritized goal-matching UIA controls in planner observations (`max_controls=90`), added safe `mspaint.exe` launch resolution, stripped echoed role prefixes (`ListItem: System`), raised semantic fuzzy matching threshold to `0.82` (blocking `Shapes → Share`), and added idempotent loop termination.
+- **Cross-app Notepad task memory (`core/desktop_agent.py`, `core/skills.py`)**: Extended `TaskContext` with verified result/file/objective tracking (600 s expiry) and wired `"write the result in Notepad"` to write only verified prior results with visual AI cursor sync and readback verification.
+- **Screen awareness (`tools/screen.py`)**: Added routing for `"Check my screen and see what am I doing."`, `"What am I doing right now?"`, `"What changed?"`, and `"Read this paragraph."`, with Layer 2 WinRT OCR fallback and grounded deterministic fallback.
 
 ### Added
-- **Expanded reading experience (`ui/markdown.py`, `ui/Capsule.qml`)**: Dark-glass RichText Markdown renderer with code blocks, tables, formatted formulas, clickable links, inline **Find**, **Copy code**, **Regenerate**, **Continue**, and **Follow up**.
-- **Orb state feedback (`ui/Orb.qml`)**: Distinct state styling across listening, thinking, researching, executing, speaking, success, error, awaiting approval, offline, and context-ready.
-- **Global Desktop Copilot & Writing Assistant (`core/copilot.py`, `tools/writing.py`, `ui/CopilotMenu.qml`, `ui/hotkey.py`)**: `Ctrl+Alt+K` contextual menu with sensitive-window exclusions, deterministic sub-millisecond English spell/grammar fixes, LRU-cached local LLM rewrites/translations (English, Hindi, Malayalam architecture), and verified safe text replacement with Undo.
-- **Coding Copilot, Terminal Intelligence & VS Code Bridge (`tools/coding.py`, `core/bridge.py`, `integrations/vscode-jarvis/`)**: Static Python/JSON/security diagnostics, Python/PowerShell/Git/pip terminal error classifier, diff-previewed workspace file patcher with rollback, authenticated loopback `EditorBridge`, and minimal VS Code extension package.
-- **Persistent Memory & Complete Settings (`core/memory.py`, `ui/preferences.py`)**: Privacy-filtered local SQLite memory store with search/export/clear, plus Writing & Coding, Memory, Performance, and About preferences pages.
+- **`core/realtime.py`**: Single `RealtimeHub` providing `ConversationSession` (continuous follow-up window), `SentenceChunker` (streaming TTS splitter with `<think>`/JSON/duplicate suppression), opt-in `LiveScreenWatcher` (zero screenshots/GPU idle), opt-in cooldown-gated `ProactiveMonitor`, and `frame_digest()` deduplication.
+- **`tools/visual_workflows.py`**: `find_and_open_file_visually()` with extension allowlist (`SAFE_OPEN_EXTENSIONS`), `st_mtime` sorting, bounded scrolling, real AI cursor arrival sync, UIA `Invoke` + safe viewer verification.
+- **Built-in Windows 11 WinRT OCR** (`windows_ocr_lines()`): zero-install fallback (`en-GB`/`en-US`, ~`638 ms`).
+- **Persisted real-time settings** in `ui/preferences.py` (`live_conversation`, `conversation_timeout_s`, `live_screen_awareness=False`, `screen_poll_ms`, `proactive_assistance=False`, `streaming_tts`).
+- **Documentation**: `docs/REALTIME_ARCHITECTURE.md`, `docs/SCREEN_AWARENESS.md`, `docs/PERFORMANCE_BENCHMARKS.md`, updated `docs/UNIVERSAL_COMPUTER_USE.md` and `docs/KNOWN_LIMITATIONS.md`.
+- **Tests**: `tests/test_autonomous_loop.py`, `tests/test_natural_routing.py`, `tests/test_realtime_and_fixes.py` (**`289 passed in 42.53s`**).

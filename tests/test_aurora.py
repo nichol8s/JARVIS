@@ -333,11 +333,11 @@ def test_auto_profile_routing_and_keep_alive(monkeypatch):
 
     monkeypatch.setattr("psutil.virtual_memory", lambda: SimpleNamespace(available=8 * 2**30))
     prefs = Preferences(profile="Auto")
-    assert choose(prefs, "qwen3:4b", task="Explain recursion") == "qwen3:8b"
-    assert choose(prefs, "qwen3:4b", task="Plan a multi-step workflow") == "qwen3.5:9b"
+    assert choose(prefs, "qwen3.5:9b", task="Explain recursion") == "qwen3.5:9b"
+    assert choose(prefs, "qwen3.5:9b", task="Plan a multi-step workflow") == "qwen3.5:9b"
     assert choose(prefs, "qwen3:4b", fast=True) == "qwen3:4b"
     monkeypatch.setattr("psutil.virtual_memory", lambda: SimpleNamespace(available=2 * 2**30))
-    assert choose(prefs, "qwen3:4b", task="Plan a multi-step workflow") == "qwen3:4b"
+    assert choose(prefs, "qwen3.5:9b", task="Plan a multi-step workflow") == "qwen3.5:9b"
     prefs.powerful_model = "custom-power"
     monkeypatch.setattr("psutil.virtual_memory", lambda: SimpleNamespace(available=8 * 2**30))
     assert choose(prefs, "qwen3:4b", task="Plan a workflow") == "custom-power"

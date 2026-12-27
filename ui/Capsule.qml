@@ -11,6 +11,7 @@ Item {
     property string searchQuery: ""
     property bool searchOpen: false
     property string contextTag: ""
+    property bool overdriveOnline: false
     property bool expanded: false
     property string artifactPath: ""
     property string artifactFormat: ""
@@ -51,14 +52,14 @@ Item {
 
     property string displayDetail: {
         if (phase === "thinking" && (detail === "Thinking…" || detail === ""))
-            return minimal ? "" : "Thinking"
+            return overdriveOnline ? "OVERDRIVE  /  Thinking" : minimal ? "" : "Thinking"
         if ((phase === "activating" || phase === "listening") && detail === "Starting microphone…")
             return ""
         return detail.replace(/^\s{0,3}#{1,6}\s+/gm, "").replace(/\*\*/g, "")
     }
 
     property string effectiveFullText: fullText.length > 0 ? fullText : displayDetail
-    property bool isLongResponse: (label.truncated || effectiveFullText.length > 220 || effectiveFullText.split("\n").length > 3) && ["success", "speaking"].includes(phase) && !interactive
+    property bool isLongResponse: (label.truncated || effectiveFullText.length > 220 || effectiveFullText.split("\n").length > 3) && (["success", "speaking"].includes(phase) || (phase === "thinking" && fullText.length > 0)) && !interactive
     property bool canStop: ["thinking", "executing", "speaking"].includes(phase) && !interactive && !review
     property bool hasCompactActions: !expanded && !interactive && !review && !hasArtifact && (isLongResponse || canStop)
 
@@ -177,6 +178,13 @@ Item {
             field.forceActiveFocus()
             field.selectAll()
         }
+    }
+
+    function editCommand(value) {
+        review = false
+        field.text = value
+        focusInput()
+        field.selectAll()
     }
 
     function focusInput() {
@@ -394,7 +402,7 @@ Item {
             anchors.fill: parent
             controller: root
             cornerRadius: frame.radius
-            opacity: 0.78 + 0.22 * root.glow
+            opacity: 0.94 + 0.06 * root.glow
         }
 
         // Living Companion Core (organic energy nucleus, NOT a generic icon or ring)
@@ -851,6 +859,8 @@ Item {
                 spacing: 6
                 Repeater {
                     model: {
+                        if (root.phase === "thinking" || root.phase === "executing")
+                            return [{label: "Stop", act: "stop"}, {label: "Copy", act: "copy"}, {label: "Collapse ↑", act: "collapse"}]
                         let base = []
                         if (root.phase === "speaking")
                             base.push({ label: "Stop", act: "stop" })
@@ -921,9 +931,9 @@ Item {
             }
         }
 
-        // Interactive text entry (ONLY active in explicit Interactive Input Mode)
+        // Interactive text entry or voice review transcript display
         Item {
-            visible: root.interactive
+            visible: root.interactive || root.review
             x: 54
             y: 0
             width: parent.width - 68
@@ -932,7 +942,7 @@ Item {
             Text {
                 anchors.verticalCenter: parent.verticalCenter
                 visible: !root.typing
-                text: "Ask Jarvis…"
+                text: root.overdriveOnline ? "Ask OVERDRIVE..." : "Ask Jarvis…"
                 color: "#7f899c"
                 font { family: "Segoe UI Variable"; pixelSize: 15 }
             }
@@ -944,7 +954,7 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 height: 26
                 clip: true
-                enabled: root.interactive
+                enabled: root.interactive || root.review
                 focus: root.interactive
                 font { family: "Segoe UI Variable"; pixelSize: 15 }
                 color: "#f4f7fc"
@@ -964,22 +974,28 @@ Item {
             }
         }
 
-        // Low-confidence voice review actions (Confirm / Retry)
+        // Low-confidence voice review actions (Confirm / Edit / Retry / Cancel)
         Row {
             x: 54
             y: 56
-            spacing: 8
+            spacing: 7
             visible: root.review
             Repeater {
-                model: ["Confirm", "Retry"]
+                model: ["Confirm", "Edit", "Retry", "Cancel"]
                 Rectangle {
                     required property string modelData
-                    width: 82; height: 28; radius: 14
-                    color: Qt.alpha(root.accent, click.containsMouse ? 0.30 : 0.16)
+                    width: modelData === "Confirm" ? 78 : 68
+                    height: 28
+                    radius: 14
+                    color: modelData === "Cancel"
+                        ? Qt.alpha("#f36c7e", click.containsMouse ? 0.30 : 0.16)
+                        : Qt.alpha(root.accent, click.containsMouse ? 0.32 : (modelData === "Confirm" ? 0.24 : 0.14))
+                    border.width: modelData === "Confirm" ? 1 : 0
+                    border.color: Qt.alpha(root.accent, 0.55)
                     Text {
                         anchors.centerIn: parent
                         text: parent.modelData
-                        color: "#f3f6fb"
+                        color: parent.modelData === "Cancel" ? "#ffd6dc" : "#f3f6fb"
                         font { family: "Segoe UI Variable"; pixelSize: 12; weight: Font.Medium }
                     }
                     MouseArea {
@@ -987,7 +1003,21 @@ Item {
                         anchors.fill: parent
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: if (parent.modelData === "Retry") root.listenAgain(); else field.accepted()
+                        onClicked: {
+                            if (parent.modelData === "Retry") {
+                                root.listenAgain()
+                            } else if (parent.modelData === "Edit") {
+                                root.focusInput()
+                                field.forceActiveFocus()
+                                field.selectAll()
+                            } else if (parent.modelData === "Cancel") {
+                                root.review = false
+                                field.clear()
+                                root.cancel()
+                            } else {
+                                field.accepted()
+                            }
+                        }
                     }
                 }
             }

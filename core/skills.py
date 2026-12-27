@@ -4,8 +4,32 @@ from tools.screen import screen_plan
 from tools.mail import Draft, ContactResolver, Outlook
 
 
+_SPOKEN_ONES = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+    "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
+    "seventeen": 17, "eighteen": 18, "nineteen": 19,
+}
+_SPOKEN_TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90}
+
+
+def _normalize_spoken_numbers(text: str) -> str:
+    """Convert common spoken numbers (e.g. 'seventeen by twenty-three') to digits."""
+    def _repl_tens(m):
+        return str(_SPOKEN_TENS[m[1].lower()] + _SPOKEN_ONES[m[2].lower()])
+
+    out = re.sub(
+        r"\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[-\s]+(one|two|three|four|five|six|seven|eight|nine)\b",
+        _repl_tens,
+        text,
+        flags=re.I,
+    )
+    for word, val in {**_SPOKEN_ONES, **_SPOKEN_TENS}.items():
+        out = re.sub(rf"\b{word}\b", str(val), out, flags=re.I)
+    return out
+
+
 def interpret(agent, text):
-    q = re.sub(r"^(?:jarvis[ ,]+|please )+", "", text.strip(), flags=re.I).rstrip(".?!")
+    q = re.sub(r"^(?:jarvis[ ,]+|please |can you |could you )+", "", text.strip(), flags=re.I).rstrip(".?!")
 
     context = screen_plan(q)
     if context:
@@ -16,8 +40,65 @@ def interpret(agent, text):
     def match(pattern):
         return re.fullmatch(pattern, q, re.I)
 
+    # --- Compound Visual File Discovery & Open (must run BEFORE greedy simple 'open'/'find' matchers!) ---
+    kind_pat = r"(pdfs?|images?|photos?|pictures?|word|docx|doc|excel|spreadsheet|xlsx|powerpoint|presentation|pptx|text|txt|markdown|md|csv|videos?|audio|documents?|files?)"
+    folder_pat = r"(downloads|documents|desktop|pictures|music|videos|jarvis)"
+    # Preserve existing single-phrase `newest_pdf` expectation when user didn't ask to open it.
+    if match(r"open downloads and find (?:the )?(?:newest|latest) pdf"):
+        return [step("newest_pdf")]
+    if m := match(
+        rf"(?:open|go to|navigate to) (?:my |the )?{folder_pat}(?: folder)?[, ]+(?:and |then )*(?:find|locate|get|show(?: me)?)(?: the)?(?: (?:newest|latest|most recent|a|an|my))? {kind_pat}(?: file| document)?(?:,? (?:and |then )*(open|show)(?: it| that)?)?"
+    ):
+        action_verb = (m[3] or "").lower()
+        return [step("visual_find_file", folder=m[1].lower(), kind=m[2].lower(), open_file=(action_verb == "open"))]
+    if m := match(
+        rf"(?:find|locate|get|show(?: me)?)(?: the)?(?: (?:newest|latest|most recent)) {kind_pat}(?: file| document)? in (?:my |the )?{folder_pat}(?: folder)?(?:,? (?:and |then )*(open|show)(?: it| that)?)?"
+    ):
+        action_verb = (m[3] or "").lower()
+        return [step("visual_find_file", folder=m[2].lower(), kind=m[1].lower(), open_file=(action_verb == "open"))]
+    if m := match(rf"(?:go to|open) (?:my |the )?{folder_pat}(?: folder)?[, ]+(?:and |then )*open (?:my |the )?([a-z0-9 _-]+?)(?: folder)?"):
+        return [step("fs_open_folder", folder=f"{m[1]}/{m[2].strip()}")]
+
+    # --- Cross-app verified result -> Notepad memory ---
+    if match(r"(?:write|type|put|paste) (?:the result|the answer|that result|that|it) (?:in|into) notepad"):
+        return [step("write_last_result_notepad")]
+    # --- Compound Calculator & Cross-App Workflows ---
+    if m := match(r"(?:calculate|compute) (.+?) (?:and|then) (?:write|type|put) (?:the result|the answer|it|that) (?:in|into) notepad"):
+        expr = _normalize_spoken_numbers(m[1].strip())
+        return [step("calc_to_notepad", expression=expr)]
+    if m := match(r"(?:open|launch|use) (?:the )?calculator[, ]+(?:and |to )?(?:multiply|divide|add|subtract) (.+)"):
+        norm_expr = _normalize_spoken_numbers(q)
+        m2 = re.search(r"(multiply|divide|add|subtract)\s+(\d+(?:\.\d+)?)\s+(?:by|and|from|to|into|times)\s+(\d+(?:\.\d+)?)", norm_expr, re.I)
+        if m2:
+            sym = {"multiply": "*", "divide": "/", "add": "+", "subtract": "-"}[m2[1].lower()]
+            expr = f"{m2[3]} {sym} {m2[2]}" if m2[1].lower() == "subtract" else f"{m2[2]} {sym} {m2[3]}"
+            return [step("calculator", expression=expr)]
+    if m := match(r"(?:open|launch) (?:windows )?settings[, ]+(?:and |then )*(?:navigate|go) to (display|brightness|bluetooth|wi-?fi|sound|audio|network)"):
+        return [step("visual_settings", topic=m[1].lower(), highlight="")]
+
+    if m := match(r"(increase|decrease|raise|lower) (?:the )?(?:system )?volume"):
+        direction = "up" if m[1].lower() in ("increase", "raise") else "down"
+        return [step("system_volume", direction=direction)]
+    if m := match(r"(mute|unmute) (?:the )?(?:system )?(?:audio|sound)"):
+        return [step("system_mute", action=m[1].lower())]
     if m := match(r"(?:system )?volume (up|down)"):
         return [step("system_volume", direction=m[1].lower())]
+    if m := match(r"clear (?:the )?(?:calculator|calculation|display)"):
+        return [step("calculator_control", name="Clear")]
+    if m := match(r"(?:click|press) (?:the )?(equals|clear|clear entry|open navigation|open history flyout|settings|plus|minus|multiply by|divide by|decimal separator|backspace|percent|[0-9]) (?:button|menu)?(?: for me)?"):
+        return [step("calculator_control", name=m[1])]
+    if m := match(r"(?:click|press) (?:the )?(equals|clear|clear entry|open navigation|open history flyout|settings|plus|minus|multiply by|divide by|decimal separator|backspace|percent)(?: for me)?"):
+        return [step("calculator_control", name=m[1])]
+    if m := match(r"(?:now |also )?(?:multiply|divide|add|subtract) ([a-z0-9.\-]+) (?:by|and|from|to|into|times) ([a-z0-9.\-]+(?:-[a-z]+)?)"):
+        norm_q = _normalize_spoken_numbers(q)
+        nm = re.search(r"(multiply|divide|add|subtract) (\d+(?:\.\d+)?) (?:by|and|from|to|into|times) (\d+(?:\.\d+)?)", norm_q, re.I)
+        if nm:
+            sym = {"multiply": "*", "divide": "/", "add": "+", "subtract": "-"}[nm[1].lower()]
+            expr = f"{nm[3]} {sym} {nm[2]}" if nm[1].lower() == "subtract" else f"{nm[2]} {sym} {nm[3]}"
+            return [step("calculator", expression=expr)]
+    if m := match(r"(?:calculate|compute) (.+?)(?: (?:using|in) (?:the )?calculator)?"):
+        if re.search(r"(\d\s*[+\-*/×÷]\s*\d|\b(?:plus|minus|times|multiplied by|divided by|into)\b)", m[1], re.I):
+            return [step("calculator", expression=m[1])]
     if m:=match(r"(?:open|launch|use) (?:the )?calculator (?:and |to )?(?:do|calculate|compute|enter) (.+)"):
         return [step("calculator",expression=m[1])]
     if match(r"(?:take|capture) a screenshot and copy (?:it|that)"):
@@ -28,8 +109,8 @@ def interpret(agent, text):
         return [step("document",file="this",question="summary")]
     if match(r"open notepad and write a summary of (?:what's on my screen|this screen)"):
         return [step("screen_note")]
-    if m:=match(r"open notepad and write (.+)"):
-        return [step("notepad_type",text=m[1].strip("'\""))]
+    if m:=match(r"open notepad and (?:write|type) (.+)"):
+        return [step("notepad_type",text=m[1].strip("'\"“”").rstrip("."))]
     if match(r"close (?:this|the current|the active) tab"):
         return [step("foreground_tab")]
     if m:=match(r"move this window to the (left|right)"):
@@ -131,11 +212,12 @@ def interpret(agent, text):
         folder = (m[3] or "Desktop").strip()
         return [step("screen_artifact", format=fmt, title="Screen Notes", folder=folder)]
     if m := match(
-        r"(?:export|save) (?:this|the) (?:answer|explanation|response)(?: as (?:a )?(pdf|word(?: document)?|docx|markdown|md|text|txt))?(?: (?:to|in|on) (.+))?"
+        r"(?:export|save) (?:this|the|the previous|previous) (?:answer|explanation|response)(?: (?:as|to) (?:a )?(pdf|word(?: document)?|docx|markdown|md|text|txt))?(?: (?:to|in|on) (.+))?"
     ):
         fmt = fmt_map.get((m[1] or "md").lower(), "md")
         folder = (m[2] or "Desktop").strip()
-        return [step("answer_artifact", format=fmt, title="Jarvis Notes", folder=folder)]
+        from uuid import uuid4
+        return [step("answer_artifact", format=fmt, title=f"Jarvis Notes {uuid4().hex[:10]}", folder=folder)]
     if m := match(
         r"(?:read|use) (?:this|the) (?:pdf|document|report) and (?:create|make) (?:revision notes|a (powerpoint|presentation|pdf|word(?: document)?|docx))(?: (?:as|into) (?:a )?(pdf|word(?: document)?|docx|powerpoint|presentation|pptx))?(?: (?:to|in|on) (.+))?"
     ):
@@ -177,7 +259,13 @@ def interpret(agent, text):
         return [step("fs_open_folder", folder="containing")]
     if match(r"go back") and getattr(getattr(agent, "fs", None), "history", []):
         return [step("fs_back")]
-    if m := match(r"open (?:my |the )?(.+? folder|downloads|documents|desktop|pictures|music|videos|jarvis)"):
+    if m := match(r"open (brave|chrome|edge)(?:,? (?:and |then )?)?(?:search(?: for)?|look up) (.+)"):
+        return [step("visual_browser_search", browser=m[1].lower(), query=m[2].strip(" \"'"))]
+    if m := match(r"open (display|bluetooth|wi-?fi|sound|audio|network) settings"):
+        return [step("visual_settings", topic=m[1].lower(), highlight="")]
+    if m := match(r"show me where (brightness|sound|audio|bluetooth|wi-?fi) is"):
+        return [step("visual_settings", topic=m[1].lower(), highlight=m[1].lower())]
+    if m := match(r"open (?:my |the )?(downloads|documents|desktop|pictures|music|videos|jarvis|[a-z0-9 _-]{2,30} folder)(?: instead)?"):
         return [step("fs_open_folder", folder=m[1])]
     if match(r"(?:show|list) (?:my )?recent files"):
         return [step("fs_recent", folder="", kind="")]
@@ -186,7 +274,7 @@ def interpret(agent, text):
     if match(r"find (?:the )?pdf i downloaded today"):
         return [step("fs_find", query="today", ext="pdf", folder="Downloads")]
     if m := match(r"find (?:my |the )?(.+?)(?: in (downloads|documents|desktop|jarvis))?"):
-        if not re.search(r"\b(?:videos?|on youtube|on google)\b", m[1], re.I):
+        if not re.search(r"\b(?:videos?|on youtube|on google)\b", m[1], re.I) and not re.search(r"\band\b|\bthen\b|,", m[1], re.I):
             return [step("fs_find", query=m[1], ext="", folder=m[2] or "")]
     if match(r"open (?:this|the selected (?:file|folder)|that)"):
         return [step("fs_open", path="this")]
@@ -246,8 +334,10 @@ def register(agent, r, provider, stop):
 
     computer = ComputerController(stop)
 
-    from tools.calculator import calculate
-    from tools.laptop import adjust_volume
+    from tools.calculator import calculate, click_control
+    r.add("calculator_control", "Invoking Calculator control", {"name": str}, lambda name: click_control(agent.screen.target, name, stop), "automation", model=False)
+    from tools.laptop import adjust_volume, set_mute
+    r.add("system_mute", "Setting system mute", {"action": ("mute", "unmute")}, set_mute, "automation", model=False)
     from pathlib import Path
     import os
     from tools.windows_actions import close_tab,place_window
@@ -270,12 +360,113 @@ def register(agent, r, provider, stop):
         return computer.notepad(summary)
     r.add("newest_pdf","Finding newest PDF",{},newest,"files",model=False)
     r.add("screen_note","Screen context active",{},note,"launch","medium",True,False)
-    r.add("calculator","Using Calculator",{"expression":str},lambda expression:calculate(expression,stop),"launch",model=False)
+    r.add(
+        "calculator",
+        "Using Calculator",
+        {"expression": str},
+        lambda expression: calculate(
+            expression,
+            stop,
+            cursor=agent.desktop_agent.cursor if getattr(agent.prefs, "visual_execution", True) else None,
+        ),
+        "launch",
+        model=False,
+    )
+
+    def _visual_settings(topic, highlight=""):
+        from tools.visual_workflows import open_settings_visually
+
+        res = open_settings_visually(
+            topic,
+            cursor=agent.desktop_agent.cursor if getattr(agent.prefs, "visual_execution", True) else None,
+            stop=stop,
+            highlight_query=highlight,
+            own_hwnds=getattr(agent.screen, "own_hwnds", ()),
+        )
+        return res.summary
+
+    def _visual_browser_search(browser, query):
+        from tools.visual_workflows import browser_search_visually
+
+        if not getattr(agent.prefs, "automation", True):
+            raise Refused("Browser automation is disabled in Settings.")
+        res = browser_search_visually(
+            browser,
+            query,
+            cursor=agent.desktop_agent.cursor if getattr(agent.prefs, "visual_execution", True) else None,
+            stop=stop,
+            own_hwnds=getattr(agent.screen, "own_hwnds", ()),
+        )
+        if not res.ok:
+            raise Refused(res.summary)
+        return res.summary
+
+    def _visual_find_file(folder, kind, open_file=True):
+        from tools.visual_workflows import find_and_open_file_visually
+
+        if not getattr(agent.prefs, "files", True):
+            raise Refused("File access disabled.")
+        if open_file and not getattr(agent.prefs, "launch", True):
+            raise Refused("Opening files is disabled in Settings.")
+        res = find_and_open_file_visually(
+            folder,
+            kind,
+            open_file=bool(open_file),
+            cursor=agent.desktop_agent.cursor if getattr(agent.prefs, "visual_execution", True) else None,
+            stop=stop,
+            own_hwnds=getattr(agent.screen, "own_hwnds", ()),
+        )
+        if not res.ok:
+            raise Refused(res.summary)
+        # Track verified filename in task context for follow-ups.
+        m_file = re.search(r"(?:Opened|Newest [A-Za-z]+ in [^:]+:|launched)\s+([^,]+\.[A-Za-z0-9]+)", res.summary)
+        if m_file:
+            fname = m_file[1].strip().rstrip(".")
+            agent.desktop_agent.record_verified_result("FileExplorer", "open_file" if open_file else "find_file", fname, app_name="Explorer")
+        return res.summary
+
+    def _write_last_result_notepad():
+        val = agent.desktop_agent.get_verified_result()
+        if not val:
+            raise Refused("I don't have a verified previous result to write into Notepad yet.")
+        cursor = agent.desktop_agent.cursor if getattr(agent.prefs, "visual_execution", True) else None
+        res = computer.notepad(val, cursor=cursor)
+        agent.desktop_agent.record_verified_result("Notepad", "write_result", val, app_name="Notepad")
+        return f"Wrote {val} in Notepad. {res}"
+
+    def _calc_to_notepad(expression):
+        cursor = agent.desktop_agent.cursor if getattr(agent.prefs, "visual_execution", True) else None
+        calc_msg = calculate(expression, stop, cursor=cursor)
+        m_res = re.search(r"Calculator shows (-?[\d,.]+)", calc_msg)
+        if not m_res:
+            raise Refused(calc_msg)
+        val = m_res[1]
+        agent.desktop_agent.record_verified_result("Calculator", "calculate", val, app_name="Calculator")
+        np_msg = computer.notepad(val, cursor=cursor)
+        return f"Calculator shows {val}. {np_msg}"
+
+    r.add("write_last_result_notepad", "Writing verified result to Notepad", {}, _write_last_result_notepad, "automation", model=False)
+    r.add("visual_find_file", "Finding file visually", {"folder": str, "kind": str, "open_file": bool}, _visual_find_file, "files", model=False)
+    r.add("calc_to_notepad", "Calculating and writing to Notepad", {"expression": str}, _calc_to_notepad, "automation", model=False)
+    r.add("visual_settings", "Navigating Windows Settings", {"topic": str, "highlight": str}, _visual_settings, "launch", model=False)
+    r.add("visual_browser_search", "Searching in browser", {"browser": ("brave", "chrome", "edge"), "query": str}, _visual_browser_search, "automation", model=False)
 
     # --- FileSystemController tools ---
     def fs_open_folder(folder):
         if not getattr(agent.prefs, "files", True):
             raise Refused("File access disabled.")
+        if getattr(agent.prefs, "visual_execution", True):
+            from tools.visual_workflows import EXPLORER_FOLDERS, open_folder_visually
+
+            fkey = folder.strip().lower().removesuffix(" folder")
+            if fkey in EXPLORER_FOLDERS:
+                res = open_folder_visually(
+                    fkey,
+                    cursor=agent.desktop_agent.cursor,
+                    stop=stop,
+                    own_hwnds=getattr(agent.screen, "own_hwnds", ()),
+                )
+                return res.summary
         return agent.fs.open_folder(folder, agent.screen.target)
 
     def fs_list(folder=""):
@@ -548,7 +739,10 @@ def register(agent, r, provider, stop):
         "notepad_type",
         "Type in new Notepad",
         {"text": str},
-        computer.notepad,
+        lambda text: computer.notepad(
+            text,
+            cursor=agent.desktop_agent.cursor if getattr(agent.prefs, "visual_execution", True) else None,
+        ),
         "launch",
         "medium",
         False,

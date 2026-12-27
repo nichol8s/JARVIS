@@ -190,10 +190,38 @@ class ArtifactEngine:
     ) -> dict:
         fmt_low = fmt.lower().lstrip(".")
         dest = self.resolve_destination(fmt_low, title, folder, fs=fs)
-        if dest.exists():
+        overwrite = dest.exists()
+        if overwrite:
             if not ask or ask(f"Overwrite existing {dest.name} in {dest.parent.name}?") != "once":
                 raise Refused(f"{dest.name} already exists and overwrite was not approved.")
 
+        from tempfile import NamedTemporaryFile
+        from time import perf_counter
+        import os
+        started = perf_counter()
+        with NamedTemporaryFile(dir=dest.parent, prefix=".jarvis-", suffix=dest.suffix, delete=False) as tmp:
+            staged = Path(tmp.name)
+        try:
+            meta = self._render(staged, fmt_low, title, content)
+            from core.metrics import elapsed, mark
+            mark(artifact_creation_ms=elapsed(started))
+            started = perf_counter()
+            self.verify(staged, fmt_low)
+            if overwrite:
+                staged.replace(dest)
+            elif os.name == "nt":
+                staged.rename(dest)  # Windows refuses to overwrite a raced creation.
+            else:
+                os.link(staged, dest)
+            mark(artifact_verification_ms=elapsed(started))
+        finally:
+            staged.unlink(missing_ok=True)
+        return {
+            "path": str(dest), "name": dest.name, "format": fmt_low,
+            "folder": str(dest.parent), "size": dest.stat().st_size, "meta": meta,
+        }
+
+    def _render(self, dest, fmt_low, title, content):
         if fmt_low == "pdf":
             meta = self._write_pdf(dest, title, content)
         elif fmt_low == "docx":
@@ -211,15 +239,7 @@ class ArtifactEngine:
             dest.write_text(content, encoding="utf-8")
             meta = f"{dest.parent.name} · {dest.stat().st_size:,} bytes"
 
-        self.verify(dest, fmt_low)
-        return {
-            "path": str(dest),
-            "name": dest.name,
-            "format": fmt_low,
-            "folder": str(dest.parent),
-            "size": dest.stat().st_size,
-            "meta": meta,
-        }
+        return meta
 
     def _write_pdf(self, dest: Path, title: str, content: str) -> str:
         from pypdf import PdfReader
@@ -302,7 +322,14 @@ class ArtifactEngine:
                 story.append(Paragraph(_inline_markup(b["text"]), body_style))
 
         doc.build(story, onFirstPage=on_page, onLaterPages=on_page)
-        pages = len(PdfReader(str(dest)).pages)
+        reader = PdfReader(str(dest))
+        pages = len(reader.pages)
+        # Compare body tokens after stripping Markdown and PDF line wrapping.
+        words = re.findall(r"[a-zA-Z0-9]{3,}", content.casefold())
+        if words:
+            rendered = " ".join(page.extract_text() or "" for page in reader.pages).casefold()
+            if sum(word in rendered for word in words) < len(words) * 0.85:
+                raise Refused("The rendered PDF could not be matched to the answer.")
         return f"{dest.parent.name} · {pages} page{'s' if pages != 1 else ''}"
 
     def _write_docx(self, dest: Path, title: str, content: str) -> str:

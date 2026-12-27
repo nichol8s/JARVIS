@@ -128,7 +128,7 @@ def _stream_pcm(response, samplerate: int, text: str, send, stop: Event, volume:
     import numpy as np
     import sounddevice as sd
 
-    send("speaking", text)
+    first = True
     scale = max(0.0, min(1.0, volume / 100.0))
     carry = b""
     with sd.RawOutputStream(samplerate=samplerate, channels=1, dtype="int16") as out:
@@ -145,7 +145,12 @@ def _stream_pcm(response, samplerate: int, text: str, send, stop: Event, volume:
             if scale < 0.99:
                 arr = np.frombuffer(buf, dtype="<i2").astype(np.float32) * scale
                 buf = np.clip(arr, -32768, 32767).astype("<i2").tobytes()
+            if stop.is_set():
+                return
             out.write(buf)
+            if first:
+                send("speaking", text)
+                first = False
     if not stop.is_set():
         send("spoken", text)
 

@@ -256,7 +256,10 @@ class FileSystemController:
 
     def open_folder(self, folder: str, target_hwnd: int = 0) -> str:
         target = self.resolve_folder(folder, target_hwnd)
-        os.startfile(target)
+        try:
+            os.startfile(str(target.resolve()))
+        except OSError as exc:
+            raise Refused("Explorer could not open the folder. Check access and availability.") from exc
         self._record_folder(target)
         return f"Opened {target}."
 

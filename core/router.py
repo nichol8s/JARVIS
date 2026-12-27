@@ -74,6 +74,8 @@ def parse(text):
         return prefix + [step("web_search", query=m[1])]
     if low.startswith(("open ", "launch ", "start ")):
         name = low.split(" ", 1)[1]
+        if name.startswith("the ") and name[4:] in APPS:
+            name = name[4:]
         if name in APPS:
             return [step("open_application", application=name)]
         if name in SITES:

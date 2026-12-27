@@ -1,6 +1,8 @@
 """Local model discovery and capability-driven routing."""
 
 import base64
+import re
+from config.settings import FAST_MODEL, DEEP_MODEL, VISION_MODEL
 from io import BytesIO
 import json
 from dataclasses import dataclass
@@ -69,30 +71,114 @@ def profiles(rows):
     }
 
 
+@dataclass(frozen=True)
+class ModelRouter:
+    selected_model: str | None
+    reason: str
+    task_class: str
+    mode: str
+    context_size: int
+    vision_required: bool = False
+    tool_required: bool = False
+
+    @staticmethod
+    def light(task):
+        if len(task) > 200 or re.search(
+            r"\b(?:debug|derive|prove|design|compare|detail|detailed|architecture|reason|analyze|risk|security|dose|why|then|step|previous|above|earlier)\b", task, re.I
+        ):
+            return False
+        words = re.search(r"\b([\d,]+)\s+words?\b", task, re.I)
+        if words and int(words[1].replace(",", "") or 0) > 80:
+            return False
+        if re.fullmatch(r"(?:what (?:is|are)|what's|who is|define|explain) .+", task.strip(), re.I):
+            return bool(re.search(r"(?i)\b(?:briefly|in (?:one|two|1|2) sentences?|one word|[1-9]\d? words?)\b", task)
+                        )
+        return len(task) <= 180 and bool(re.fullmatch(
+            r"(?:hi|hello|thanks|good morning|how are you)[.!?]*|"
+            r"(?:fix (?:the )?spelling|correct spelling|extract (?:the )?(?:date|name)|classify sentiment|rewrite briefly)(?:: | of ).+",
+            task.strip(), re.I
+        )) and not re.search(r"\b(and|then|debug|code|explain|analyze)\b", task, re.I)
+
+    @classmethod
+    def route(
+        cls,
+        prefs,
+        default,
+        task,
+        *,
+        direct=False,
+        tools=False,
+        vision=False,
+        desktop_agent=False,
+        resident=(),
+        history=False,
+        available=None,
+        vram=None,
+    ):
+        from providers.lifecycle import engine
+        if direct:
+            return cls(None, "known_command", "command", "direct", 0, False, True)
+        if engine.state == "READY":
+            return cls(engine.model, "manual_activation", "deep", "overdrive", engine.context, vision, tools)
+        if vision:
+            v_model = getattr(prefs, "vision_model", "") or VISION_MODEL
+            return cls(
+                v_model,
+                "vision_required",
+                "vision",
+                "vision",
+                getattr(prefs, "context_size", 4096),
+                True,
+                tools,
+            )
+        if desktop_agent:
+            d_model = getattr(prefs, "agent_model", "") or getattr(prefs, "balanced_model", "") or default
+            return cls(
+                d_model,
+                "desktop_agent",
+                "desktop",
+                "desktop_agent",
+                getattr(prefs, "context_size", 4096),
+                False,
+                True,
+            )
+        name = choose(prefs, default, task="Plan " + task if tools or vision else task)
+        reason = "profile"
+        auto = getattr(prefs, "profile", "") in ("Auto", "Automatic")
+        fast_name = getattr(prefs, "fast_model", "") or FAST_MODEL
+        normal = getattr(prefs, "balanced_model", "") or default
+        if auto and name == fast_name:
+            reason = "lightweight"
+            followup = history and re.search(r"(?i)\b(it|that|this|those|same|them)\b", task)
+            if followup:
+                name, reason = normal, "history_dependency"
+            elif normal in resident and fast_name not in resident and not (
+                available is not None and available < 768 and vram is not None and vram < 512
+            ):
+                name, reason = normal, "reuse_warm_smart"
+            elif (available is not None and available < 2500) or (vram is not None and vram < 2200):
+                reason = "small_memory_footprint"
+        fast = name == fast_name
+        return cls(name, reason, "fast" if fast else "normal",
+                   getattr(prefs, "profile", "Custom"), getattr(prefs, "context_size", 4096), vision, tools)
+
+
 def choose(prefs, default, fast=False, task=""):
     fallback = getattr(prefs, "model", "") or default
     raw_profile = getattr(prefs, "profile", "Custom")
     alias = {"Automatic": "Auto", "Deep": "Powerful", "Offline": "Balanced"}
     profile = "Fast" if fast else alias.get(raw_profile, raw_profile)
+    if profile == "Fast" or (profile == "Auto" and ModelRouter.light(task)):
+        return getattr(prefs, "fast_model", "") or FAST_MODEL
     if profile == "Auto":
-        import re
-
-        from providers.ollama import routine_chat
-
-        if routine_chat(task):
-            profile = "Balanced"
-        elif re.search(
-            r"\b(?:prove|analyze|debug|design|derive|plan|compare|reason|summarize|workflow)\b",
-            task,
-            re.IGNORECASE,
-        ):
-            profile = "Powerful"
-        else:
-            profile = "Balanced"
+        if re.match(r"(?i)(plan|debug|design|analyze|derive|prove)\b", task):
+            powerful = getattr(prefs, "powerful_model", "")
+            if powerful:
+                return powerful
+        return getattr(prefs, "balanced_model", "") or default
     if profile == "Custom":
         return fallback
     explicit_by_profile = {
-        "Fast": getattr(prefs, "fast_model", ""),
         "Balanced": getattr(prefs, "balanced_model", ""),
         "Powerful": getattr(prefs, "powerful_model", ""),
         "Maximum": getattr(prefs, "powerful_model", ""),
@@ -102,31 +188,9 @@ def choose(prefs, default, fast=False, task=""):
     try:
         measured = json.loads(RESULTS.read_text("utf8"))
         ranked = profiles(measured)
-        selected = override_model or ranked.get(lookup_profile, default if fast else fallback)
-        if alias.get(getattr(prefs, "profile", ""), getattr(prefs, "profile", "")) == "Auto" and selected != default:
-            import psutil
-
-            cost = next(
-                (
-                    row.get("ram_delta_mib", 0)
-                    for row in measured
-                    if row["model"] == selected
-                ),
-                0,
-            )
-            avail_mib = psutil.virtual_memory().available / 2**20
-            if avail_mib < max(1200, cost + 700):
-                balanced = ranked.get("Balanced", default)
-                balanced_cost = next(
-                    (row.get("ram_delta_mib", 0) for row in measured if row["model"] == balanced),
-                    0,
-                )
-                if balanced != selected and avail_mib >= max(1200, balanced_cost + 500):
-                    return balanced
-                return ranked.get("Fast", default)
-        return selected
+        return override_model or ranked.get(lookup_profile, fallback)
     except (OSError, ValueError):
-        return override_model or (default if fast else fallback)
+        return override_model or fallback
 
 
 def require_local(provider, name=None):
@@ -138,17 +202,26 @@ def require_local(provider, name=None):
         raise Refused("Screen context requires a local model.")
 
 
-def _unload_non_vision(manager, keep):
-    for entry in manager.info("/api/ps").get("models", []):
-        other = entry.get("name")
-        if other and other != keep and not manager.capabilities(other).supports_vision:
-            try:
-                manager.info("/api/generate", {"model": other, "keep_alive": 0, "stream": False})
-            except Exception:
-                pass
+_VISION_CACHE: dict[tuple[str, str], bool] = {}
+
+
+def supports_vision_cached(host: str, model: str) -> bool:
+    """Query Ollama /api/show once per (host, model) to verify real vision capability."""
+    key = (host, model)
+    if key in _VISION_CACHE:
+        return _VISION_CACHE[key]
+    try:
+        supported = ProviderManager(host).capabilities(model).supports_vision
+    except Exception:
+        supported = False
+    _VISION_CACHE[key] = supported
+    return supported
 
 
 def describe(provider, name, image, question=""):
+    from providers.lifecycle import engine
+    if engine.state == "READY":
+        name = engine.model
     if not name:
         import psutil
 
@@ -157,10 +230,10 @@ def describe(provider, name, image, question=""):
         resident = {m["name"] for m in manager.info("/api/ps").get("models", [])}
         # Prefer resident vision models, then larger/faster vision models that fit RAM + ~2.2 GiB VRAM headroom.
         for entry in sorted(
-            installed, key=lambda m: (m["name"] not in resident, -m.get("size", 0))
+            installed, key=lambda m: (m["name"] not in resident, m["name"] != VISION_MODEL, m.get("size", 0))
         ):
             candidate = entry["name"]
-            if "cloud" in candidate.lower():
+            if "cloud" in candidate.lower() or candidate == DEEP_MODEL or "inkling" in candidate.lower() or candidate.startswith(("gemma", "gpt-oss")):
                 continue
             if candidate not in resident:
                 size = entry.get("size", 0)
@@ -173,8 +246,6 @@ def describe(provider, name, image, question=""):
                 require_local(provider, candidate)
             except Refused:
                 continue
-            if candidate not in resident:
-                _unload_non_vision(manager, candidate)
             name = candidate
             break
     if name:
@@ -186,10 +257,32 @@ def describe(provider, name, image, question=""):
         raise Refused(
             "No eligible local vision model is available. Check the selected model and available memory."
         )
+    import psutil
+    if isinstance(provider, Ollama):
+        manager = ProviderManager(provider.host)
+        loaded = manager.info("/api/ps").get("models", [])
+        resident = {m["name"] for m in loaded}
+        size = next((m.get("size", 0) for m in manager.info("/api/tags").get("models", []) if m["name"] == name), 0)
+        floor = 768 * 2**20 if name in resident else max(2.2 * 2**30, size - 2.2 * 2**30)
+        if name not in resident and loaded:
+            # Release previously used JARVIS text/fast model before judging vision RAM headroom.
+            try:
+                engine.release_previous(manager, name, loaded)
+            except Exception:
+                pass
+        if psutil.virtual_memory().available < floor:
+            try:
+                from providers.speech import release_speech_caches
+
+                release_speech_caches()
+            except Exception:
+                pass
+        if psutil.virtual_memory().available < floor:
+            raise Refused("Insufficient free RAM for local vision. Use accessible text or close idle applications.")
     copy = image.copy()
-    copy.thumbnail((1440, 1000))
+    copy.thumbnail((960, 640))
     out = BytesIO()
-    copy.save(out, "PNG")
+    copy.convert("RGB").save(out, "JPEG", quality=82, optimize=True)
     instruction = (
         f"Answer the user's question about this screenshot concisely and accurately: {question}. "
         if question
@@ -203,5 +296,7 @@ def describe(provider, name, image, question=""):
         }
     ]
     client = Ollama(provider.host, name, provider.cancelled)
+    client.context_size = min(4096, getattr(provider, "context_size", 4096))
+    client.max_predict = 384
     client.keep_alive = "0s" if isinstance(provider, Ollama) and provider.keep_alive == "0s" else "2m"
     return "".join(client.stream(messages))

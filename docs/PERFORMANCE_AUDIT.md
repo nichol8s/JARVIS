@@ -1,0 +1,17 @@
+# Performance audit
+
+## Baseline and evidence
+
+The working tree already contained an in-progress upgrade. Its baseline suite passed 186 tests. No model was resident at the initial check. No active JARVIS Python process was observed. Available RAM was 2.83 GiB, and the GPU reported 3134 MiB free at 56 degrees C. The saved profile was Auto, context 4096, Whisper small.en, keep-alive Auto. The custom model field said 4B but the recorded normal route actually used 9B. All six listed models were installed. The three Qwens advertised thinking and tools. The 9B variant also advertised vision. Inkling reported tools, vision and completion. Gemma advertised vision and completion. GPT-OSS advertised tools, thinking and completion.
+
+The earlier 173-second observation has unknown residency, model, completion and file status. No attribution is possible from those totals. Two other records show 375.19 and 268.55 seconds to first content with 21.87 and 0.046 seconds of model loading. The latter rules out loading as a sufficient explanation for that historical request. A third record shows 256.33 seconds to content. Those logs lack hidden-token timing and prompt correlation. They cannot prove that thinking caused the entire delay.
+
+The unchanged assistant was asked “Explain RAM in two sentences.” twice with a cooperative 50-second / 450 MiB guard. Both runs ended without useful text at 54.29 and 58.77 seconds. The first was cold. The runner was still warming around the second submission. No warm classification was assumed for that attempt. These are censored results, so no percentage reduction in total completion can be inferred. Ollama logged 4 of 33 layers offloaded in a baseline load and showed a CPU-heavy split. During testing free RAM briefly fell below 1 GiB. Host load varied, including the baseline suite running during part of this window. Neither sustained paging nor thermal throttling was established.
+
+## Decisions and limits
+
+The earlier provider enabled extended generation on ordinary detailed answers. The new policy uses direct generation on the known 8B and 9B models for routine questions, reserving thinking for reasoning cues. Bounded 4B outputs remain schema validated before presentation. Time to first provider content can therefore precede the first displayable answer. A synthetic three-check benchmark supported 8B over 9B for text speed. It is insufficient to infer general reasoning parity. Keep 9B available for manual text use and vision. No automatic context change was justified. The smaller 2048 window saved little relative to the loss of history capacity.
+
+The matrix required a retry after an Ollama residency timeout. The first tool-selection wording also failed. The revised prompt describes the available actions explicitly. Tool choices are scored without dispatch. Actual agent execution still checks schemas and permissions. Plain explanation plus PDF previously lacked a dedicated compound path. The new pattern avoids a planner round trip and reuses the answer. Unsupported wordings can still take another route.
+
+Counters sample system memory and the first NVIDIA adapter, not per-process ownership. Peak samples may miss transients. No continuous shared GPU, disk queue, CPU or thermal recording was added. A speech playback callback does not measure acoustic onset. The first desktop acknowledgement is a state transition, not a display scanout timestamp. No system settings, installed models or saved user preferences were changed.

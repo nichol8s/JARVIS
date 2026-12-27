@@ -7,8 +7,9 @@ from dotenv import dotenv_values
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PROMPT = (
-    "You are JARVIS, a calm, clear and professional personal assistant. "
-    "Follow the user's requested length and format, including long explanations. "
+    "You are JARVIS, a calm, sharp, concise personal assistant. "
+    "Reply briefly in 1 or 2 natural sentences by default unless the user explicitly asks for detail. "
+    "Never add filler like 'Let me know if you need further assistance' or repeat the question. "
     "Answer directly. You can only provide text. Never claim to have performed "
     "an action. The application handles supported commands separately."
 )
@@ -24,6 +25,12 @@ class Settings:
     prompt: str
 
 
+NORMAL_MODEL = "qwen3:8b"
+VISION_MODEL = "qwen3.5:9b"
+FAST_MODEL = "qwen3:4b"
+DEEP_MODEL = "nikspence/inkling-2-mini:q2_k"
+
+
 def load(path: Path = ROOT / ".env") -> Settings:
     env = {**dotenv_values(path, interpolate=False), **os.environ}
 
@@ -32,7 +39,7 @@ def load(path: Path = ROOT / ".env") -> Settings:
 
     if read("JARVIS_PROVIDER", "ollama").lower() != "ollama":
         raise ValueError("Only JARVIS_PROVIDER=ollama is supported.")
-    model = read("JARVIS_MODEL", "qwen3:4b")
+    model = read("JARVIS_MODEL", NORMAL_MODEL)
     if not re.fullmatch(r"[A-Za-z0-9][\w.-]*(?:/[\w.-]+)*(?::[\w.-]+)?", model):
         raise ValueError("Invalid JARVIS_MODEL.")
     host = read("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")

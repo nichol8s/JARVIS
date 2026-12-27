@@ -8,10 +8,10 @@ import difflib
 import json
 from pathlib import Path
 import re
-import subprocess
 from threading import Event
 
 from core.copilot import format_diff_preview, is_sensitive_window
+from config.settings import NORMAL_MODEL
 from providers.models import choose
 from providers.ollama import Ollama
 from tools.registry import Refused
@@ -173,7 +173,7 @@ class CodingCopilot:
         question: str = "",
         provider=None,
         prefs=None,
-        default_model: str = "qwen3:8b",
+        default_model: str = NORMAL_MODEL,
         host: str = "http://127.0.0.1:11434",
         stop: Event | None = None,
     ) -> dict:
@@ -194,8 +194,7 @@ class CodingCopilot:
 
         active_provider = provider
         if active_provider is None and prefs is not None:
-            is_fast = action in ("explain", "document") and len(raw) < 1200
-            model_name = choose(prefs, default_model, fast=is_fast, task=f"{action} {lang} code")
+            model_name = choose(prefs, default_model, task=f"{action} {lang} code")
             active_provider = Ollama(host, model_name, stop.is_set)
 
         if active_provider is None:

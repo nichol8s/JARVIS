@@ -8,6 +8,7 @@ import re
 from threading import Event
 
 from core.copilot import format_diff_preview
+from config.settings import NORMAL_MODEL
 from providers.models import choose
 from providers.ollama import Ollama
 from tools.registry import Refused
@@ -99,7 +100,7 @@ class WritingAssistant:
         *,
         provider=None,
         prefs=None,
-        default_model: str = "qwen3:4b",
+        default_model: str = NORMAL_MODEL,
         host: str = "http://127.0.0.1:11434",
         language: str = "English",
         tone: str = "professional",
@@ -141,11 +142,11 @@ class WritingAssistant:
 
         active_provider = provider
         if active_provider is None and prefs is not None:
-            use_fast = action in ("fix_grammar", "fix_spelling", "make_concise", "improve_clarity")
+            use_fast = len(raw) < 360 and action in ("fix_grammar", "fix_spelling", "make_concise", "improve_clarity")
             model_name = choose(prefs, default_model, fast=use_fast, task=action)
             active_provider = Ollama(host, model_name, stop.is_set)
         elif isinstance(active_provider, Ollama):
-            if prefs is not None and action in ("fix_grammar", "fix_spelling"):
+            if prefs is not None and len(raw) < 360 and action in ("fix_grammar", "fix_spelling"):
                 fast_model = choose(prefs, active_provider.model, fast=True, task=action)
                 active_provider = Ollama(active_provider.host, fast_model, stop.is_set)
 

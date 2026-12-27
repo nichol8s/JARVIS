@@ -79,6 +79,23 @@ def extra(cmd):
         return win32api.EnumDisplayDevices(None, 0).DeviceString
 
 
+def set_mute(action):
+    import pythoncom
+    from pycaw.pycaw import AudioUtilities
+    from tools.registry import Refused
+
+    pythoncom.CoInitialize()
+    try:
+        endpoint = AudioUtilities.GetSpeakers().EndpointVolume
+        desired = action == "mute"
+        endpoint.SetMute(int(desired), None)
+        if bool(endpoint.GetMute()) != desired:
+            raise Refused("Could not verify the system mute state.")
+        return "Audio muted." if desired else "Audio unmuted."
+    finally:
+        pythoncom.CoUninitialize()
+
+
 def adjust_volume(direction):
     import pythoncom
     from pycaw.pycaw import AudioUtilities

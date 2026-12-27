@@ -83,7 +83,7 @@ class BrowserManager:
             if not self.browser or not self.browser.is_connected() or name == "browser":
                 if self.browser and self.browser.is_connected():
                     if getattr(self, "active_name", "") == self.name:
-                        self.page = self.browser.new_page()
+                        self.page = self.context.new_page()
                         self.results = None
                         return f"Opened a new {self.name} tab."
                     # Leave the previous managed window open until session end.
@@ -94,7 +94,11 @@ class BrowserManager:
                 self.context = self.browser.new_context()
                 self.page = self.context.new_page()
                 self.results = None
+            if self.page.is_closed() and (name in ("play_result", "media", "volume", "seek") or (name == "navigation" and args["action"] != "new tab")):
+                raise Refused("The managed tab was closed. Open the intended page again.")
             if self.page.is_closed():
+                self.results = None
+                self.pending = None
                 self.page = (
                     next(iter(self.context.pages), None) or self.context.new_page()
                 )
@@ -138,7 +142,20 @@ class BrowserManager:
                 self.goto(youtube_url(query))
                 if not self.is_results(query):
                     raise Refused("YouTube redirected the search. Check the browser.")
-                self.videos().first.wait_for(state="visible", timeout=15000)
+                from playwright.sync_api import TimeoutError as PlaywrightTimeout
+                for attempt in range(30):
+                    if stop.is_set():
+                        raise InterruptedError()
+                    try:
+                        self.videos().first.wait_for(state="visible", timeout=500)
+                        break
+                    except PlaywrightTimeout:
+                        if not self.is_results(query) or attempt == 29:
+                            raise Refused("Cannot verify YouTube results. Check the tab for a consent prompt.") from None
+                if stop.is_set():
+                    raise InterruptedError()
+                if not self.is_results(query):
+                    raise Refused("YouTube redirected before results loaded.")
                 self.results = query
                 return f"Here are the YouTube results for {query}."
             if urlsplit(p.url).hostname != "www.youtube.com":
@@ -199,6 +216,11 @@ class BrowserManager:
             return "Opened a new tab."
         if action == "close tab":
             p.close()
+            if not p.is_closed():
+                raise Refused("The tab is still open.")
+            self.results = self.pending = None
+            if self.context.pages:
+                self.page = self.context.pages[-1]
             return "Closed the managed tab."
         if action.startswith("scroll"):
             p.mouse.wheel(0, 600 if action.endswith("down") else -600)

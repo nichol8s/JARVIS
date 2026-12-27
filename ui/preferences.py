@@ -53,6 +53,7 @@ class Preferences:
     retention: int = 120
     engine: str = "Whisper"
     quality: str = "base.en"
+    endpoint_frames: int = 9
     rate: int = 0
     volume: int = 90
     tts_provider: str = "Auto"
@@ -87,6 +88,11 @@ class Preferences:
     override_sound: bool = False
     aggressive: bool = False
     response_depth: str = "Adaptive"
+    overdrive_model: str = ""
+    overdrive_context: int = 8192
+    prewarm: bool = False
+    telemetry: bool = True
+    voice_mode: str = "Adaptive"
     profile: str = "Auto"
     fast_model: str = ""
     balanced_model: str = ""
@@ -111,6 +117,25 @@ class Preferences:
     coding_assist: bool = True
     bridge_enabled: bool = True
     memory_enabled: bool = True
+    freefall_enabled: bool = True
+    freefall_path: str = r"C:\collegeproject\freefall-main"
+    default_interaction_mode: str = "Guide"
+    screen_capture_scope: str = "Active window"
+    highlight_enabled: bool = True
+    ai_cursor_enabled: bool = True
+    ai_cursor_speed: str = "Normal"
+    ai_cursor_label: bool = True
+    visual_execution: bool = True
+    execution_profile: str = "Visual"
+    emergency_stop_shortcut: str = "Ctrl+Alt+Escape"
+    confirmation_strictness: str = "Balanced"
+    freefall_max_steps: int = 8
+    live_conversation: bool = True
+    conversation_timeout_s: int = 25
+    live_screen_awareness: bool = False
+    screen_poll_ms: int = 500
+    proactive_assistance: bool = False
+    streaming_tts: bool = True
 
     @classmethod
     def read(cls):
@@ -131,6 +156,8 @@ class Preferences:
             for k in ("secondary", "halo", "override_color"):
                 if not valid_color(getattr(prefs, k)):
                     setattr(prefs, k, getattr(defaults, k))
+            if "voice_mode" not in stored:
+                prefs.voice_mode = "Never" if not prefs.speak_auto else "Adaptive" if prefs.speak_summaries else "Always"
             prefs.version = 3
             if not valid_color(prefs.accent):
                 prefs.accent = defaults.accent
@@ -210,14 +237,14 @@ AURORA = {
 def tokens(p, override=False):
     surface = QColor(
         {
-            "Aurora Glass": "#171c26",
-            "Smoked Glass": "#121318",
-            "Liquid Glass": "#1b2230",
-            "Minimal Acrylic": "#18191f",
-            "Glass": "#1b2230",
+            "Aurora Glass": "#0d111a",
+            "Smoked Glass": "#0b0d12",
+            "Liquid Glass": "#111724",
+            "Minimal Acrylic": "#111319",
+            "Glass": "#111724",
             "Deep black": "#050507",
-            "System": "#24262b",
-        }.get(p.theme, "#17181e")
+            "System": "#1a1d24",
+        }.get(p.theme, "#0d111a")
     )
     if p.theme == "System":
         from PySide6.QtGui import QGuiApplication
@@ -226,13 +253,13 @@ def tokens(p, override=False):
         if surface.lightness() > 135:
             surface = surface.darker(420)
     alpha_delta = {
-        "Aurora Glass": 0.06,
-        "Smoked Glass": 0.04,
-        "Liquid Glass": 0.10,
-        "Minimal Acrylic": 0.02,
-        "Glass": 0.10,
+        "Aurora Glass": 0.02,
+        "Smoked Glass": 0.00,
+        "Liquid Glass": 0.06,
+        "Minimal Acrylic": 0.01,
+        "Glass": 0.06,
     }.get(p.theme, 0.0)
-    surface.setAlphaF(max(0.45, 1 - p.transparency * 0.005 - alpha_delta))
+    surface.setAlphaF(max(0.86, 1 - p.transparency * 0.004 - alpha_delta))
     if override:
         surface = QColor("#f310080e")
     intensity = {
@@ -421,6 +448,7 @@ def settings_dialog(prefs, settings, preview=lambda p: None, commit=lambda p: No
         "Recognition",
         {"Whisper": "Faster Whisper · English", "Vosk": "Vosk · English"},
     )
+    choice("endpoint_frames", "End-of-speech silence", {6: "480 ms (quick)", 9: "720 ms (default)", 12: "960 ms (long pauses)"})
     choice(
         "quality",
         "Quality",
@@ -455,8 +483,7 @@ def settings_dialog(prefs, settings, preview=lambda p: None, commit=lambda p: No
     number("rate", "Speech rate", -5, 5)
     number("volume", "Volume")
     number("tts_expressiveness", "Expressiveness")
-    check("speak_auto", "Speak automatically")
-    check("speak_summaries", "Speak summaries only")
+    choice("voice_mode", "Voice response", ["Adaptive", "Always", "Never"])
     check("barge_in", "Interrupt speech on command (barge-in)")
     check("listen", "Listen on activation")
     check("wake", "Listen locally for “Jarvis” while idle")
@@ -514,15 +541,22 @@ def settings_dialog(prefs, settings, preview=lambda p: None, commit=lambda p: No
     agent_model = QLineEdit(draft.agent_model)
     agent_model.setPlaceholderText("Use text model")
     fast_model = QLineEdit(draft.fast_model)
-    fast_model.setPlaceholderText("Auto from benchmark")
+    from config.settings import FAST_MODEL, DEEP_MODEL
+    fast_model.setPlaceholderText(FAST_MODEL)
     balanced_model = QLineEdit(draft.balanced_model)
-    balanced_model.setPlaceholderText("Auto from benchmark")
+    balanced_model.setPlaceholderText(settings.model)
     powerful_model = QLineEdit(draft.powerful_model)
     powerful_model.setPlaceholderText("Auto from benchmark")
     vision = QLineEdit(draft.vision_model)
     vision.setPlaceholderText("Automatic local vision model")
     form.addRow("Fast model", fast_model)
-    form.addRow("Balanced model", balanced_model)
+    form.addRow("Normal / Balanced model", balanced_model)
+    deep = QLineEdit(draft.overdrive_model)
+    deep.setPlaceholderText(DEEP_MODEL)
+    form.addRow("OVERDRIVE local model (next activation)", deep)
+    choice("overdrive_context", "OVERDRIVE context (larger uses more RAM)", {n: str(n) for n in (4096,8192,16384,32768)})
+    check("prewarm", "Prewarm normal model after OVERDRIVE if RAM allows")
+    check("telemetry", "Log performance timings without prompt text")
     form.addRow("Powerful model", powerful_model)
     form.addRow("Agent model", agent_model)
     form.addRow("Vision model", vision)
@@ -533,6 +567,33 @@ def settings_dialog(prefs, settings, preview=lambda p: None, commit=lambda p: No
     form = page("Agents")
     check("agent", "Enable agent tools")
     number("steps", "Step limit", 1, 8)
+    form.addRow(QLabel("Freefall screen-agent integration"))
+    check("freefall_enabled", "Enable Freefall compatible adapter (local source)")
+    freefall_path = QLineEdit(draft.freefall_path)
+    freefall_path.setPlaceholderText(r"C:\collegeproject\freefall-main")
+    form.addRow("Freefall source path", freefall_path)
+    choice("default_interaction_mode", "Default desktop mode", ["Guide", "Preview", "Action"])
+    choice("screen_capture_scope", "Screen capture scope", ["Active window", "Monitor"])
+    check("highlight_enabled", "Show transparent click-through element highlights")
+    check("ai_cursor_enabled", "Show independent animated JARVIS AI cursor")
+    check("visual_execution", "Visual Execution (show cursor moving to real controls before acting)")
+    choice("execution_profile", "Execution profile", ["Fast", "Visual", "Teaching"])
+    choice("ai_cursor_speed", "AI cursor speed", ["Fast", "Normal", "Slow"])
+    check("ai_cursor_label", "Show compact JARVIS label on AI cursor")
+    choice("confirmation_strictness", "Confirmation behavior", ["Balanced", "Strict"])
+    number("freefall_max_steps", "Desktop plan step limit", 1, 8)
+    freefall_status_label = QLabel("Checking…")
+    form.addRow("Adapter status", freefall_status_label)
+    try:
+        from providers.freefall import FreefallAdapter
+
+        _ff = FreefallAdapter(draft.freefall_path, draft.freefall_enabled).status()
+        freefall_status_label.setText(
+            f"{'Available' if _ff.available else 'Unavailable'} "
+            f"(v{_ff.version or 'n/a'}, {len(_ff.loaded_modules)} modules)"
+        )
+    except Exception:
+        freefall_status_label.setText("Unavailable")
 
     form = page("Appearance")
     choice(
@@ -747,14 +808,17 @@ def settings_dialog(prefs, settings, preview=lambda p: None, commit=lambda p: No
     form.addRow(QLabel("JARVIS Desktop AI Companion — Local-First Architecture"))
     form.addRow(QLabel("Shortcuts: Ctrl+Space (Voice) · Ctrl+Alt+Space (Text) · Ctrl+Alt+K (Copilot)"))
     form.addRow(QLabel("Privacy: Local Ollama, Whisper/Vosk, SQLite Memory, Loopback Bridge"))
-    fields = {"model": model, "fast_model": fast_model, "balanced_model": balanced_model,
+    fields = {"overdrive_model": deep, "model": model, "fast_model": fast_model, "balanced_model": balanced_model,
               "powerful_model": powerful_model, "agent_model": agent_model,
-              "vision_model": vision, "elevenlabs_voice": el_voice}
+              "vision_model": vision, "elevenlabs_voice": el_voice,
+              "freefall_path": freefall_path}
     controls.update(fields)
     buttons = QDialogButtonBox(QDialogButtonBox.Apply | QDialogButtonBox.Cancel | QDialogButtonBox.RestoreDefaults)
     apply_button = buttons.button(QDialogButtonBox.Apply)
 
     def collect():
+        draft.speak_auto = draft.voice_mode != "Never"
+        draft.speak_summaries = draft.voice_mode == "Adaptive"
         for key, widget in fields.items():
             setattr(draft, key, widget.text().strip())
 

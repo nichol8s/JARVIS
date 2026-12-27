@@ -1,5 +1,7 @@
 # JARVIS Architecture
 
+See [runtime flow and safety](docs/ARCHITECTURE.md) for the current latency pass.
+
 ## System Overview
 
 ```mermaid
@@ -32,5 +34,5 @@ flowchart TD
 ## Backend & Tools Layer
 
 - **Structured Tool Validation (`tools/registry.py`)**: Model-generated plans are constrained to JSON arrays of registered tool names and schemas, rejecting unknown tools, extra arguments, out-of-range values, and missing required parameters.
-- **Model Selection (`providers/models.py`)**: Supports `Auto`, `Fast`, `Balanced`, `Deep`/`Powerful`, `Maximum`, `Offline`, and `Custom` modes backed by `data/model-benchmark.json` and live `psutil` available-RAM checks.
+- **Model Selection (`providers/models.py`)**: Auto resolves short standalone language tasks to the fast model and ordinary work to the normal model. Deterministic plans remain in the existing parser and registry. Profiles include `Auto`, `Fast`, `Balanced`, `Deep`/`Powerful`, `Maximum`, `Offline`, and `Custom` modes. Explicit profiles can consult benchmark rankings. See PERFORMANCE.md for switching, voice, and request metrics.
 - **Artifacts (`tools/artifacts.py`)**: Creates and re-reads/verifies `pdf`, `docx`, `xlsx`, `pptx`, `csv`, `md`, `txt`.

@@ -53,7 +53,7 @@ class ComputerController:
         self.stop = stop
         self.screen = ScreenObserver()
 
-    def notepad(self, text):
+    def notepad(self, text, cursor=None):
         import subprocess
 
         before = set(self.screen.windows("notepad"))
@@ -66,33 +66,8 @@ class ComputerController:
             if len(current) != 1:
                 continue
             hwnd = current.pop()
-            children = []
-            win32gui.EnumChildWindows(hwnd, lambda h, _: children.append(h), None)
-            editors = [
-                h
-                for h in children
-                if win32gui.GetClassName(h).lower()
-                in ("richeditd2dpt", "edit", "richedit50w")
-                and win32gui.IsWindowVisible(h)
-            ]
-            if len(editors) != 1:
-                continue
-            h = editors[0]
-            if win32gui.SendMessage(h, win32con.WM_GETTEXTLENGTH, 0, 0):
-                raise Refused("The new editor isn't empty. I left it unchanged.")
-            if self.stop.is_set():
-                raise InterruptedError()
-            # Insert at the caret, without replacing the document or simulating hotkeys.
-            win32gui.SendMessage(h, win32con.EM_REPLACESEL, 1, text)
-            import ctypes
+            return insert_empty_note(hwnd, text, self.stop, cursor=cursor)
 
-            buf = ctypes.create_unicode_buffer(len(text) * 2 + 3)
-            ctypes.windll.user32.SendMessageW(
-                ctypes.c_void_p(h), win32con.WM_GETTEXT, len(buf), buf
-            )
-            if buf.value == text:
-                return "I verified the text in a new Notepad window."
-            raise Refused("Notepad opened, but I couldn't verify the text.")
         raise Refused(
             "I couldn't isolate a new empty Notepad window. No text was inserted."
         )
@@ -158,3 +133,122 @@ class ComputerController:
                 )
             self.stop.wait(3)
         raise Refused("Monitoring timed out without a verified result.")
+
+
+def find_notepad_editor(hwnd, timeout_s=3.0, stop=None):
+    """Locate the active document editor inside classic or modern tabbed Windows 11 Notepad.
+
+    Excludes search boxes, rename inputs, formatting toolbar fields, and hidden tabs.
+    """
+    end = time.monotonic() + max(0.0, timeout_s)
+    valid_classes = ("richeditd2dpt", "edit", "richedit50w")
+    while True:
+        if stop and stop.is_set():
+            raise InterruptedError()
+        if not hwnd or not win32gui.IsWindow(hwnd):
+            raise Refused("The Notepad window closed before typing.")
+        children = []
+        win32gui.EnumChildWindows(hwnd, lambda h, _: children.append(h), None)
+        candidates = []
+        for h in children:
+            try:
+                cls = win32gui.GetClassName(h).lower()
+                if cls not in valid_classes or not win32gui.IsWindowVisible(h):
+                    continue
+                l, t, r, b = win32gui.GetWindowRect(h)
+                w, ht = r - l, b - t
+                if w < 100 or ht < 40:
+                    continue
+                parent = win32gui.GetParent(h)
+                parent_cls = win32gui.GetClassName(parent).lower() if parent else ""
+                is_doc_parent = parent_cls == "notepadtextbox"
+                candidates.append((is_doc_parent, w * ht, h, (l, t, r, b)))
+            except Exception:
+                continue
+
+        if len(candidates) == 1:
+            return candidates[0][2], candidates[0][3]
+        if len(candidates) > 1:
+            # Prefer NotepadTextBox document editors over unrelated Edit inputs.
+            doc_only = [c for c in candidates if c[0]]
+            pool = doc_only or candidates
+            if len(pool) == 1:
+                return pool[0][2], pool[0][3]
+            # Multi-tab fallback: match UIA active Document ('Text editor', visible, enabled, largest/focused).
+            try:
+                import pythoncom
+                from pywinauto import Desktop
+
+                pythoncom.CoInitialize()
+                try:
+                    root = Desktop(backend="uia").window(handle=hwnd).wrapper_object()
+                    best = None
+                    for item in root.descendants(control_type="Document"):
+                        try:
+                            el = item.element_info.element
+                            if el.CurrentIsOffscreen or not el.CurrentIsEnabled:
+                                continue
+                            name = (item.element_info.name or "").strip().lower()
+                            r = el.CurrentBoundingRectangle
+                            area = max(0, r.right - r.left) * max(0, r.bottom - r.top)
+                            score = (1 if el.CurrentHasKeyboardFocus else 0, 1 if name == "text editor" else 0, area)
+                            if best is None or score > best[0]:
+                                best = (score, int(item.element_info.handle or 0), (r.left, r.top, r.right, r.bottom))
+                        except Exception:
+                            continue
+                    if best and best[1]:
+                        return best[1], best[2]
+                finally:
+                    pythoncom.CoUninitialize()
+            except Exception:
+                pass
+            pool.sort(key=lambda c: c[1], reverse=True)
+            if len(pool) == 1 or pool[0][1] > pool[1][1] * 1.5:
+                return pool[0][2], pool[0][3]
+            raise Refused("Multiple Notepad editors are ambiguous. Focus the tab you want and retry.")
+
+        if time.monotonic() >= end:
+            raise Refused("Could not locate an active Notepad document editor.")
+        if stop:
+            if stop.wait(0.1):
+                raise InterruptedError()
+        else:
+            time.sleep(0.1)
+
+
+def insert_empty_note(hwnd, text, stop, cursor=None):
+    from core.computer_use import StepTrace
+
+    if hwnd not in ScreenObserver().windows("notepad"):
+        raise Refused("Typing requires an empty Notepad window.")
+    h, rect = find_notepad_editor(hwnd, timeout_s=3.0, stop=stop)
+    if win32gui.SendMessage(h, win32con.WM_GETTEXTLENGTH, 0, 0):
+        raise Refused("The new editor isn't empty. I left it unchanged.")
+    c_start = c_arr = time.monotonic()
+    # Move independent AI cursor to the ACTUAL Notepad editor & wait for arrival BEFORE typing!
+    if cursor is not None and rect and rect[2] > rect[0] and rect[3] > rect[1]:
+        cursor.on_status("Moving to Notepad editor")
+        c_start, c_arr, _ = cursor.move_and_wait(rect, "Text editor", mode="ACTION", pulse=False, hwnd=hwnd, stop=stop)
+    if stop.is_set():
+        raise InterruptedError()
+    action_ts = time.monotonic()
+    if cursor is not None:
+        cursor.on_status("Typing into Notepad")
+    # Insert at the caret, without replacing the document or simulating hotkeys.
+    win32gui.SendMessage(h, win32con.EM_REPLACESEL, 1, text)
+    if cursor is not None:
+        cursor.on_pulse("type")
+    import ctypes
+
+    buf = ctypes.create_unicode_buffer(len(text) * 2 + 3)
+    ctypes.windll.user32.SendMessageW(
+        ctypes.c_void_p(h), win32con.WM_GETTEXT, len(buf), buf
+    )
+    ok = buf.value == text
+    if cursor is not None:
+        cursor.traces.append(
+            StepTrace("type_editor", "Notepad editor", rect, c_start, c_arr, action_ts, time.monotonic(), ok, "verified" if ok else "mismatch")
+        )
+    if ok:
+        return "I verified the text in Notepad."
+    raise Refused("Notepad opened, but I couldn't verify the text.")

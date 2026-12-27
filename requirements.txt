@@ -14,4 +14,4 @@ python-pptx>=1,<2
 pywinauto>=0.6.9,<0.7
 pycaw>=20251023
 numpy>=2,<3
-Pillow>=11,<14
+Pillow>=11.2.1,<14
