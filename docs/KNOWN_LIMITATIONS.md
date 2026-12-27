@@ -21,6 +21,7 @@ This document reflects verified limitations observed on the target laptop (`Wind
 - **Live microphone acoustics**: Automated and synthetic benchmarks use offline SAPI memory streams and cannot verify room acoustics, headset behavior, Windows microphone privacy settings, or real Indian English speech accuracy.
 - **Whisper `small.en` false reviews**: In synthetic benchmarks, `small.en` returned `0.4586` confidence on `"open calculator"` (triggering `2/6` review prompts, down from `3/6`), whereas `base.en` achieved `6/6` exact with `0/6` review prompts and >2× faster warm transcription (`566–697 ms`).
 - **Acoustic TTS verification**: Software playback callbacks were verified, but physical speaker output and acoustic barge-in require human listening.
+- **Unverified long-duration & live audio tests**: Real human microphone accuracy (Indian English / room noise), live acoustic interruption during speaker playback, and a continuous 30-minute soak stability test have not yet been executed on this machine.
 
 ## Windows Security & Focus Behavior
 
